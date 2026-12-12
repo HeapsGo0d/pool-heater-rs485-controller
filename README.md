@@ -15,14 +15,18 @@ An ESP32-S3 running ESPHome sits on the heat pump main board's central-control p
 | `tools/evoheat_scan.py` | Read-only Modbus probe: passive listen, address scan, register dump |
 | `tools/evoheat_peek.py` | Read-only: read any register(s). Needs `evoheat_scan.py` beside it |
 | `tools/evoheat_write.py` | Guarded write tool: power, mode and setpoints only, with confirm and read-back |
+| `docs/302020_00000028_communication_protocol.xls` | The manufacturer's register map. The "PC1002 with Centralized" sheet is the one this unit follows |
+| `docs/Gullberg_Janson_poolVP_Modbus.pdf` | A scanned English copy of much of the same map from another brand of pool heat pump (3 pages, image only) |
 
 The three Python tools were used with a USB RS485 adapter to work out the protocol before the ESP32 arrived. They remain useful as a second opinion if the controller ever shows something odd.
 
 ## Hardware
 
 - **Heat pump:** EvoHeat DHP-50R. Main board sticker `35005-310569`, `V2.7`; over Modbus it reports software code 569 and board version 2.7.
-- **Controller:** Waveshare **ESP32-S3-RS485-CAN-U** (external antenna version, takes 12 V directly). ESP32-S3 with 16 MB flash.
-- **For protocol work only:** a USB RS485 adapter (terminals marked `TXD+(A+)`, `TXD-(B-)`, `GND`).
+- **Heat pump specs (from EvoHeat's documents):** 23 kW, rated water flow 125 L/min. The compressor is on/off, not inverter: register H12 (compressor type) reads 0, so compressor frequency and current always read 0.
+- **Controller:** Waveshare **ESP32-S3-RS485-CAN-U**. The `-U` version has an external antenna and takes 7 to 36 V directly, so it runs from the board's 12 V with no converter. ESP32-S3 with 16 MB flash. An optional DIN-rail case is sold for it (91.6 × 23.3 × 58.7 mm). With the antenna inside the closed cabinet, wifi read about −59 dBm, so no antenna extension was needed.
+- **For protocol work only:** a DSD TECH **SH-U11F** USB RS485 adapter (isolated, FTDI chip, TX/RX LEDs). Terminals used: `TXD+(A+)`, `TXD-(B-)`, `GND`. Leave `RXD+`/`RXD-` (RS422 only) and the `5V→` power output empty, and leave the 120 Ω jumper as it arrives. On Windows it shows as "USB Serial Port (COMx)" plus "USB Serial Converter"; no driver install was needed.
+- **The original wifi module** (LinkedGo "WIFI_TXMK V1.4", an Aquatemp dongle built on an HF-LPT230 wifi module with a separate MCU) died from weathering. Its terminal block is +12V, 485A, 485B, GND, and it plugged into the panel bus (CN8). A replacement costs a few hundred dollars and keeps the cloud dependency, which is why this project exists.
 
 ### Main board connectors
 
@@ -73,28 +77,94 @@ Confirmed on this unit, 3 to 4 December 2026:
 - Temperatures are signed 16-bit values in tenths of a degree. `65535` means a sensor failure.
 - Each read was answered in roughly 170 ms with no errors.
 
-The register map comes from the document "PC1002 with Centralized" (`302020_00000028 communication protocol.xls`). That document is not in this repository.
+The register map comes from the "PC1002 with Centralized" sheet of [`docs/302020_00000028_communication_protocol.xls`](docs/302020_00000028_communication_protocol.xls). Its code 569 entry ("35005-310569") matches the sticker on this unit's main board. Two other sheets in the same file, a Chinese 1200-baud protocol using registers 3000 to 3038 and a data-types table, describe a different controller and don't apply here.
+
+[`docs/Gullberg_Janson_poolVP_Modbus.pdf`](docs/Gullberg_Janson_poolVP_Modbus.pdf) has the same table for registers 1011 to 2020 and 2075 to 2084 (2021 to 2074 aren't in it). It adds two rows the XLS lacks, 1166 (R12, power-on temperature difference of an inverter heat pump) and 1173 (H38, use pressure sensor), and marks 2011 onwards as read-only.
 
 ### Registers used
 
-"Confirmed" means observed behaving as described on this unit. "From the map" means taken from the protocol document and not yet checked against the unit.
+"Confirmed" means observed behaving as described on this unit. "Map only" means taken from the documents in `docs/` and never read or tested on this unit. Values in the map's ranges are the documents' figures, not this unit's settings.
 
 | Register | Meaning | Status |
 |---|---|---|
-| 1011 | Power (0 off, 1 on). Same as the panel's power button | Confirmed writable. When the panel changes power, this can take a minute or two to follow |
+| 1011 | Power (0 off, 1 on). Same as the panel's power button (the soft on/off, not mains) | Confirmed writable (4 December 2026). Reads back at once when written from port 3. When the panel changes power, it takes up to about two minutes to follow |
 | 1012 | Mode (0 cooling, 1 heating, 2 auto) | Read confirmed. **Write never tested**, so the controller shows mode read-only |
-| 1013 | Current setting temperature | Doesn't follow the panel on port 3. Not used |
-| 1016 | Inlet water temperature | Confirmed on port 3 |
+| 1013 | Current setting temperature | Follows the panel, but with the same lag as 1011. heatpumps4pools reported that writing it didn't work. Not used |
+| 1016 | Inlet water temperature | Confirmed on port 3 (read 0.0 on the panel bus). The controller uses 2046 instead |
 | 1135 / 1136 / 1137 | R01 cooling / R02 heating / R03 auto setpoint | 1136 write confirmed (setpoint test, panel followed) |
-| 1140 to 1143 | Setpoint limits: cooling low/high, heating low/high | Used by `evoheat_write.py` |
+| 1140 to 1143 | Setpoint limits: cooling low/high, heating low/high | Heating limits read 15.0 / 38.0 °C. Used by `evoheat_write.py` |
 | 1148 | H37 central control address | Read 0 on port 3 and 1 on the panel bus. Treated as unreliable |
-| 2011 / 2012 | Status on/off / running mode | Lag behind the outputs. 2012 reads 0 in standby. Not used for "is it running" |
-| 2019 | Outputs, bit flags: bit 0 compressor, bit 1 fan, bit 3 pump | Confirmed. Reacts at once, so it is the source of truth for running state |
-| 2020 to 2023 | EEV output, compressor frequency, compressor current, IPM temperature | From the map. Not used. This unit has an on/off compressor (nothing on the inverter port) |
-| 2034 | Switch inputs. **Bit 2 = water flow switch** | Confirmed 4 December 2026: bit clear with the pool pump running, set about 30 s after it stops. So flow = bit **not** set |
+| 2011 / 2012 | Status on/off / running mode | 2011 trails by about a minute. 2012 read 0 only on the first read after power-up and 1 thereafter, even fully off; it looks like "mode of the last run". Neither is used for "is it running" |
+| 2019 | Outputs, bit flags: bit 0 compressor, bit 1 fan high speed, bit 2 fan low speed, bit 3 circulation pump, bit 4 four-way valve | Bits 0, 1 and 3 confirmed; they react at once, so this is the source of truth for running state. Bits 2 and 4 map only (never seen set) |
+| 2020 to 2023 | EEV output, compressor frequency, compressor current, IPM temperature | EEV reads about 250 at rest. Frequency and current read 0 (on/off compressor). IPM reads 64986, probably a "no reading" marker (not confirmed). Not used |
+| 2034 | Switch inputs, 1 = open, 0 = closed: bit 0 high-pressure switch, bit 1 low-pressure switch, **bit 2 water flow switch**, bit 3 remote on/off, bit 4 mode remote, bit 5 master/slave | Bit 2 confirmed 4 December 2026: clear with the pool pump running, set about 30 s after it stops, so flow = bit **not** set. Bits 4 and 5 read set (open) in every read; their names are map only. Bits 0, 1 and 3 read clear |
 | 2045 to 2051 | T01 suction, T02 water in, T03 water out, T04 coil, T05 ambient, T06 exhaust, T07 compressor current | Confirmed (T01 to T06) |
-| 2074 to 2077 | Fault flags: sensors, protection, driver board, antifreeze/fans | Read as 0 with no fault. Bit meanings not yet observed |
+| 2074 to 2077 | Fault flags. Bit names below | All four read 0 with no fault. Bit meanings are map only; no fault has been captured yet |
 | 2083 / 2084 | Main board version / software code | Confirmed (27 = 2.7, 569) |
+
+### Other registers in the map (never read or written on this unit)
+
+All map only. Listed because they answer questions that came up; none is used by the controller or allowed by `evoheat_write.py`.
+
+| Register | Map name | Map range |
+|---|---|---|
+| 1018 (H01) | Disable automatic restart | 0 no, 1 yes |
+| 1026 (H12) | Compressor type | 0 = on/off compressor. Read 0 on this unit |
+| 1081 to 1084 (P01 to P04) | Water pump mode (normal/special/interval), interval, run time, pump run before compressor | |
+| 1101 to 1112 (D01 to D10) | Defrost settings | |
+| 1116 to 1126 (E01 to E12) | Expansion valve settings | |
+| 1122 (E07) | Setting temperature of exhaust temperature | 40 to 120 °C |
+| 1138 (R04) | Return difference for starting the unit | 0.0 to 10.0 °C |
+| 1139 (R05) | Shutdown temperature difference at constant temperature | 0.0 to 10.0 °C |
+| 1144 (H34) | Ambient temperature for stopping the heat pump | −30 to 15 °C |
+| 1145 (H03) | Temperature unit | 0 °C, 1 °F |
+| 1149 (U02) | Water flow | |
+| 1150 to 1161 | Two on/off timers (hour, minute, enable) | |
+| 2052 to 2068 | AC fan output, pressure sensor, power figures, superheat, fan speeds, antifreeze temperature and others | |
+
+### Fault flags (map only)
+
+From the XLS. The panel codes are the map's; whether they match the codes in EvoHeat's own manual hasn't been checked.
+
+- **2074:** bit 0 inlet water sensor (P01), 1 outlet water sensor (P02), 2 ambient sensor (P04), 3 coil sensor (P05), 4 suction sensor (P07), 5 discharge sensor (P081), 6 compressor over-current (E051), 7 high pressure (E01), 8 low pressure (E02), **9 water flow failure (E03)**, 10 primary winter antifreeze (E19), 11 secondary winter antifreeze (E29), 12 antifreeze (E07), 13 high discharge temperature, 14 inlet/outlet difference too big (E06), **15 defrosting**.
+- **2075:** bits 0 to 5 are lockouts after more than 3 events (compressor overload, high pressure, low pressure, water flow, antifreeze, high discharge temperature); bits 6 to 15 are inverter driver faults (F01, F02, F03, F04, F17, F18, F20, F07, F08, input under-voltage).
+- **2076:** inverter and power faults (input over-voltage, sampling voltage, F12, F19, F28, F27, F15, F16, F24, F22, input over-current, F25, IPM protection, DC fan driver board, pressure sensor PP, F26). On an on/off compressor most of these shouldn't apply.
+- **2077:** bit 0 antifreeze, 1 antifreeze in heating mode, 2 EC fan feedback, 3 fan motor 1, 4 fan motor 2, 5 DC fan communication.
+
+Two consequences, both untested: the daily pump-off should show as 2074 bit 9 (E03), and a defrost would show as 2074 bit 15. The controller treats any non-zero bit as "Fault active", so a defrost would read as a fault on the page.
+
+### Where the documents disagree
+
+- The XLS marks registers 2011 to 2084 as "W" (2011 as "Write"); the Gullberg Janson PDF and the heatpumps4pools write-up mark them read-only. They are treated as read-only here and never written.
+- The XLS packet-format sheet lists function 16 (write multiple) for writes. This unit accepted function 06 (write single), which is what the controller uses; `evoheat_write.py --fc16` is the fallback.
+- 1013 is documented as a setting, but another owner found writing it didn't work. Setpoints are written to 1135 to 1137 instead.
+- heatpumps4pools describes the panel/wifi port as a dead end for control; that matches what was found here (see below), so port 3 is used.
+
+## How the protocol was worked out
+
+Dates are December 2026. All captures used the USB adapter and `evoheat_scan.py`.
+
+**3 December, on the old wifi module's cable (panel bus, CN8).** The bus is busy. Every 1.8 seconds the main board polls address 1 (the panel, which replies with its clock), polls address 2 (no reply; probably the empty seat of the dead wifi module, which is an inference) and broadcasts a full status block. Reads worked but collided with that traffic, so a device on this cable should only listen, never poll.
+- A change on the panel travels by handshake: the panel sets a flag in register 3011 (64 for a setpoint change, 1 for power), the main board reads the changed parameter block (1091 or 1001) from the panel, clears the flag and rebroadcasts.
+- After a power cycle the panel asks for everything (flag 0x8084, meaning inferred) and the main board writes blocks 1001 and 1091 back to it within 1.5 seconds. The expansion valve homes over about 20 seconds.
+- A power cycle leaves the unit **off**; it must be switched on again at the panel.
+- Posing as the wifi module at address 2 was kept as a fallback. It was rejected as the main route because each change means handing the board a whole 90-register block that also holds defrost, valve and compressor settings.
+
+**4 December, on port 3 (CN13).** Silent until polled, every read answered first time, values matched the panel bus. Panel changes were followed through the snapshots in the register table above. Then the write tests, with `evoheat_write.py`:
+- Heating setpoint 34.0 → 34.5: acknowledged, read back 34.5, the panel showed 34.5, and the restore to 34.0 was confirmed the same way.
+- Power on: acknowledged and read back within a second; pump and fan outputs on 44 seconds later. Power off 60 seconds after on (before the compressor's usual start, about 72 seconds after power on): fan stopped, pump ran on.
+- Flow switch: register 2034 bit 2 set about 20 to 30 seconds after the pool pump stopped.
+
+**7 to 8 December:** ESPHome controller flashed and installed on CN13. GPIO17 (TX), GPIO18 (RX) and GPIO21 (transmit enable) all confirmed by it working.
+
+## Design decisions
+
+- **No Home Assistant.** ESPHome's built-in web page for control, plus a planned MCP server so Claude can read and control it. The config has no `api:` section, so the board never reboots looking for Home Assistant.
+- **Remote access** is meant to be through a VPN such as Tailscale. Never port-forward the web page to the internet.
+- **Writes are limited** to 1011 (power), 1012 (mode) and 1135 to 1137 (setpoints). The register map also exposes compressor, expansion valve and defrost settings that could damage the unit; nothing here writes them.
+- **Mode is read-only.** A mode write was never tested, a wrong mode could put a pool heater into cooling, and cooling is never used.
+- **"Running" comes from the outputs register (2019)**, which reacts immediately, not from 1011 or 2011, which lag.
+- **History** is a later addition: a logger polling the web page's API.
 
 ## The web page
 
@@ -185,19 +255,32 @@ python evoheat_write.py --port COM8 power on
 - **E03, no water flow** when the pool pump stops is normal per EvoHeat's manual; the unit restarts once flow returns.
 - After a stoppage the unit won't restart for at least 3 minutes, and once at temperature it restarts when the pool falls more than 1 °C below the setpoint (EvoHeat manual).
 - With the compressor stopped, suction, coil and exhaust drift toward the air temperature.
+- The registers only show faults active at the moment of a read; there is no fault history over Modbus. EvoHeat's manual puts the panel's own fault history in menu 6.2.5. The controller's "Last fault" line is its own record since its last restart.
+
+## Troubleshooting
+
+- **Which COM port is the USB adapter?** Run this with the adapter plugged in. The FTDI adapter is the "USB Serial Port (COMx)" line; "USB Serial Device" entries belong to other hardware.
+  ```
+  Get-PnpDevice -PresentOnly | Where-Object { $_.FriendlyName -match 'COM\d|FT232|UART|Serial' } | Format-Table FriendlyName, Status, Class
+  ```
+  A different USB socket can get a different COM number. An FTDI line with status Error means the driver is missing (FTDI's VCP driver).
+- **"Unreadable reply" lines on port 3:** A and B are swapped. On the panel bus they are just other devices' traffic.
+- **Web page says "No reply from heat pump":** check the A/B wiring and that nothing else is polling port 3. With a fresh board, the transmit-enable pin (GPIO21) was the first suspect; it is now confirmed correct.
+- **Python on Windows:** install with `winget install Python.Python.3.12` (native Windows Python, not WSL2). If `python` opens the Microsoft Store, turn off the `python.exe` and `python3.exe` App execution aliases in Windows settings.
 
 ## TODO
 
 - [ ] **MCP server.** Planned as a small Python server on the PC calling the web page's API, with four tools: get status, get faults, set power, set heating setpoint (15 to 38 °C enforced on the PC side too). Address, username and password to come from a local settings file. Open question from the chat: launched from the Claude desktop app on the PC, or elsewhere.
-- [ ] **Fault bit names.** Capture the Faults section during a real fault (for example the daily pump-off E03) and map the bits in 2074 to 2077 to EvoHeat's fault code table.
-- [ ] **Register 2034 bits 4 and 5** are set in every read. Meaning unconfirmed; ignored for now.
+- [ ] **Confirm the fault bits.** The map now gives names for every bit in 2074 to 2077 (see [Fault flags](#fault-flags-map-only)). Capture the Faults section during the daily pump-off to check 2074 bit 9 (E03), then name the bits on the web page.
+- [ ] **Defrost reads as a fault.** Per the map, 2074 bit 15 is "defrosting", not a fault, but "Fault active" counts any non-zero bit. If that's confirmed, mask bit 15 out of "Fault active" and show it as a Defrosting indicator instead.
+- [ ] **Register 2034 bits 4 and 5** are set in every read. The map calls them the mode remote and master/slave switch inputs (1 = open). Ignored for now.
 - [ ] **Mode control** is read-only. A mode write has never been tested, and cooling isn't used.
 - [ ] **Stale comment in `pool-heater.yaml`:** the RS485 section still says GPIO21 (transmit enable) is unverified. The install on 8 December 2026 proved GPIO17, GPIO18 and GPIO21 are all correct. Left as is so the file matches what is running on the unit.
 - [ ] **History** beyond the browser tab's graphs: a later nice-to-have.
-- [ ] **Exhaust temperature cut-out** for this unit is unknown.
+- [ ] **Exhaust temperature cut-out** for this unit is unknown. The map's E07 (register 1122, 40 to 120 °C) is probably it; a read-only peek would give the value. The restart band (R04, 1138) could be read the same way to check the manual's 1 °C.
 
 ## Background
 
-- The original wifi module (Aquatemp, HF-LPT230 based) died from weathering. Its FCC manual: <https://fccid.io/2ACSV-HF-LPT230/User-Manual/Users-Manual-3552381>
+- The original wifi module's HF-LPT230 FCC manual: <https://fccid.io/2ACSV-HF-LPT230/User-Manual/Users-Manual-3552381>
 - Home Assistant community thread on Aqua Temp controllers: <https://community.home-assistant.io/t/implementation-of-aqua-temp-controller/230400>
 - Another owner's write-up (heatpumps4pools) also used CN13 and noted that writing register 1013 didn't work for them, which matches what was seen here.
