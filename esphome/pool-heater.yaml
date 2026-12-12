@@ -1,0 +1,465 @@
+# ---------------------------------------------------------------------------
+# Pool heater controller - EvoHeat DHP-50R on main board port 3 (CN13)
+# Board: Waveshare ESP32-S3-RS485-CAN-U
+#
+# Version 1.0: live status, power on/off, heating setpoint, fault flags,
+#              built-in web page. No Home Assistant needed.
+#
+# Wiring, CN13 on the heat pump main board -> Waveshare board:
+#     V   (12V)  -> power terminal +
+#     G   (GND)  -> power terminal -
+#     A3         -> RS485 A+
+#     B3         -> RS485 B-
+#
+# Register facts below were confirmed on this unit on 3-4 December 2026:
+#   address 1, 9600 8N1, function 03 to read, function 06 to write.
+#   Temperatures are signed, in tenths of a degree.
+# ---------------------------------------------------------------------------
+
+substitutions:
+  device_name: pool-heater
+  friendly_name: Pool Heater
+
+esphome:
+  name: ${device_name}
+  friendly_name: ${friendly_name}
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  flash_size: 16MB
+  framework:
+    type: esp-idf
+
+logger:
+  level: INFO
+
+# No "api:" section on purpose: there is no Home Assistant, and without one
+# ESPHome would reboot every 15 minutes waiting for a connection.
+
+ota:
+  - platform: esphome
+    password: !secret ota_password
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # Fallback hotspot if it cannot join your wifi (for re-entering credentials)
+  ap:
+    ssid: "Pool Heater Setup"
+    password: !secret fallback_ap_password
+
+captive_portal:
+
+web_server:
+  port: 80
+  version: 3
+  local: true            # page assets served from the device, no internet needed
+  auth:
+    type: digest
+    username: !secret web_username
+    password: !secret web_password
+  sorting_groups:
+    - id: grp_control
+      name: "Control"
+      sorting_weight: 10
+    - id: grp_status
+      name: "Status"
+      sorting_weight: 20
+    - id: grp_temps
+      name: "Temperatures"
+      sorting_weight: 30
+    - id: grp_faults
+      name: "Faults"
+      sorting_weight: 40
+    - id: grp_device
+      name: "Controller"
+      sorting_weight: 50
+
+time:
+  - platform: sntp
+    id: clock_sntp
+    timezone: Australia/Adelaide
+
+# ----------------------------- RS485 / Modbus ------------------------------
+# TX 17 / RX 18 are from Waveshare's demo header for this board.
+# GPIO21 as the transmit-enable pin is NOT yet verified for this board:
+# check it at first power-up (see notes sent with this file).
+uart:
+  - id: uart_rs485
+    tx_pin: GPIO17
+    rx_pin: GPIO18
+    baud_rate: 9600
+    data_bits: 8
+    parity: NONE
+    stop_bits: 1
+
+modbus:
+  - id: modbus_bus
+    uart_id: uart_rs485
+    flow_control_pin: GPIO21
+    send_wait_time: 250ms
+    turnaround_time: 100ms
+
+modbus_controller:
+  - id: heatpump
+    modbus_id: modbus_bus
+    address: 1
+    update_interval: 5s
+    setup_priority: -10
+
+# -------------------------------- Controls ---------------------------------
+switch:
+  # Register 1011. Same as the power button on the panel.
+  # Note: when the PANEL changes power, this can take a minute or two to follow.
+  - platform: modbus_controller
+    modbus_controller_id: heatpump
+    id: sw_power
+    name: "Power"
+    icon: "mdi:power"
+    register_type: holding
+    address: 1011
+    bitmask: 1
+    web_server:
+      sorting_group_id: grp_control
+      sorting_weight: 1
+
+number:
+  # Register 1136 (R02). Limits match the heat pump's own (registers 1142/1143).
+  - platform: modbus_controller
+    modbus_controller_id: heatpump
+    id: num_heat_setpoint
+    name: "Heating setpoint"
+    icon: "mdi:thermometer-water"
+    address: 1136
+    value_type: S_WORD
+    multiply: 10
+    min_value: 15
+    max_value: 38
+    step: 0.5
+    unit_of_measurement: "°C"
+    mode: box
+    web_server:
+      sorting_group_id: grp_control
+      sorting_weight: 2
+
+button:
+  - platform: restart
+    name: "Restart controller"
+    entity_category: config
+    web_server:
+      sorting_group_id: grp_device
+
+# --------------------------------- Status ----------------------------------
+binary_sensor:
+  # Register 2019: the outputs the board is actually driving. Reacts at once,
+  # so this is the source of truth for "is it running".
+  - platform: modbus_controller
+    modbus_controller_id: heatpump
+    id: bs_compressor
+    name: "Compressor"
+    icon: "mdi:engine"
+    register_type: holding
+    address: 2019
+    bitmask: 0x01
+    web_server:
+      sorting_group_id: grp_status
+      sorting_weight: 2
+  - platform: modbus_controller
+    modbus_controller_id: heatpump
+    id: bs_fan
+    name: "Fan"
+    icon: "mdi:fan"
+    register_type: holding
+    address: 2019
+    bitmask: 0x02
+    web_server:
+      sorting_group_id: grp_status
+      sorting_weight: 3
+  - platform: modbus_controller
+    modbus_controller_id: heatpump
+    id: bs_pump_output
+    name: "Pump output"
+    icon: "mdi:pump"
+    register_type: holding
+    address: 2019
+    bitmask: 0x08
+    web_server:
+      sorting_group_id: grp_status
+      sorting_weight: 4
+
+  # Register 2034 bit 2: water flow switch. Observed on this unit on
+  # 4 December 2026: bit clear with the pool pump running, bit set about
+  # 30 seconds after the pool pump stopped. So flow = bit NOT set.
+  - platform: modbus_controller
+    modbus_controller_id: heatpump
+    id: bs_flow
+    name: "Water flow"
+    icon: "mdi:waves-arrow-right"
+    register_type: holding
+    address: 2034
+    bitmask: 0x04
+    filters:
+      - invert:
+    web_server:
+      sorting_group_id: grp_status
+      sorting_weight: 5
+
+  - platform: template
+    id: bs_fault
+    name: "Fault active"
+    device_class: problem
+    lambda: |-
+      if (isnan(id(s_fault_2074).state) || isnan(id(s_fault_2075).state) ||
+          isnan(id(s_fault_2076).state) || isnan(id(s_fault_2077).state)) return {};
+      return (id(s_fault_2074).state + id(s_fault_2075).state +
+              id(s_fault_2076).state + id(s_fault_2077).state) > 0;
+    on_press:
+      - lambda: |-
+          auto t = id(clock_sntp).now();
+          char when[24] = "time not set";
+          if (t.is_valid()) t.strftime(when, sizeof(when), "%d %b %Y %H:%M");
+          char buf[96];
+          snprintf(buf, sizeof(buf), "%s  flags %d / %d / %d / %d", when,
+                   (int) id(s_fault_2074).state, (int) id(s_fault_2075).state,
+                   (int) id(s_fault_2076).state, (int) id(s_fault_2077).state);
+          id(ts_last_fault).publish_state(buf);
+          ESP_LOGW("heatpump", "Fault raised: %s", buf);
+    web_server:
+      sorting_group_id: grp_faults
+      sorting_weight: 1
+
+text_sensor:
+  - platform: template
+    id: ts_state
+    name: "State"
+    icon: "mdi:heat-pump"
+    update_interval: 5s
+    lambda: |-
+      if (!id(bs_compressor).has_state()) return {"No reply from heat pump"};
+      // No water flow while switched on is the normal daily case when the pool
+      // pump timer stops (the unit raises E03 and restarts by itself when flow
+      // returns), so it is named here before the general "Fault" check.
+      if (id(sw_power).state && id(bs_flow).has_state() && !id(bs_flow).state)
+        return {"On, no water flow"};
+      if (id(bs_fault).state) return {"Fault"};
+      if (id(bs_compressor).state) return {"Heating"};
+      if (id(bs_fan).state) return {"Starting"};
+      if (id(bs_pump_output).state) return {"Pump running on"};
+      if (id(sw_power).state) return {"On, idle"};
+      return {"Off"};
+    web_server:
+      sorting_group_id: grp_status
+      sorting_weight: 1
+
+  # Register 1012, shown read-only in version 1.0.
+  - platform: template
+    id: ts_mode
+    name: "Mode"
+    icon: "mdi:sun-snowflake-variant"
+    lambda: |-
+      if (isnan(id(s_mode_raw).state)) return {};
+      int m = (int) id(s_mode_raw).state;
+      if (m == 0) return {"Cooling"};
+      if (m == 1) return {"Heating"};
+      if (m == 2) return {"Auto"};
+      return {"Unknown"};
+    web_server:
+      sorting_group_id: grp_status
+      sorting_weight: 6
+
+  - platform: template
+    id: ts_last_fault
+    name: "Last fault"
+    icon: "mdi:alert-circle-outline"
+    web_server:
+      sorting_group_id: grp_faults
+      sorting_weight: 2
+
+  - platform: wifi_info
+    ip_address:
+      name: "IP address"
+      entity_category: diagnostic
+      web_server:
+        sorting_group_id: grp_device
+
+# ------------------------------ Temperatures -------------------------------
+sensor:
+  - platform: modbus_controller
+    modbus_controller_id: heatpump
+    id: s_suction
+    name: "Suction temperature"
+    register_type: holding
+    address: 2045
+    value_type: S_WORD
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    filters:
+      - multiply: 0.1
+    web_server:
+      sorting_group_id: grp_temps
+      sorting_weight: 5
+  - platform: modbus_controller
+    modbus_controller_id: heatpump
+    id: s_inlet
+    name: "Water in"
+    register_type: holding
+    address: 2046
+    value_type: S_WORD
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    filters:
+      - multiply: 0.1
+    web_server:
+      sorting_group_id: grp_temps
+      sorting_weight: 1
+  - platform: modbus_controller
+    modbus_controller_id: heatpump
+    id: s_outlet
+    name: "Water out"
+    register_type: holding
+    address: 2047
+    value_type: S_WORD
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    filters:
+      - multiply: 0.1
+    web_server:
+      sorting_group_id: grp_temps
+      sorting_weight: 2
+  - platform: modbus_controller
+    modbus_controller_id: heatpump
+    id: s_coil
+    name: "Coil temperature"
+    register_type: holding
+    address: 2048
+    value_type: S_WORD
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    filters:
+      - multiply: 0.1
+    web_server:
+      sorting_group_id: grp_temps
+      sorting_weight: 6
+  - platform: modbus_controller
+    modbus_controller_id: heatpump
+    id: s_ambient
+    name: "Ambient"
+    register_type: holding
+    address: 2049
+    value_type: S_WORD
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    filters:
+      - multiply: 0.1
+    web_server:
+      sorting_group_id: grp_temps
+      sorting_weight: 3
+  - platform: modbus_controller
+    modbus_controller_id: heatpump
+    id: s_exhaust
+    name: "Exhaust temperature"
+    register_type: holding
+    address: 2050
+    value_type: S_WORD
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    filters:
+      - multiply: 0.1
+    web_server:
+      sorting_group_id: grp_temps
+      sorting_weight: 7
+
+  - platform: template
+    id: s_delta
+    name: "Water temperature rise"
+    unit_of_measurement: "°C"
+    device_class: temperature
+    accuracy_decimals: 1
+    update_interval: 5s
+    lambda: |-
+      if (isnan(id(s_inlet).state) || isnan(id(s_outlet).state)) return {};
+      return id(s_outlet).state - id(s_inlet).state;
+    web_server:
+      sorting_group_id: grp_temps
+      sorting_weight: 4
+
+  # Mode, read from 1012 (shown as text above)
+  - platform: modbus_controller
+    modbus_controller_id: heatpump
+    id: s_mode_raw
+    internal: true
+    register_type: holding
+    address: 1012
+    value_type: U_WORD
+
+  # ------------------------------- Fault flags -----------------------------
+  # Raw bit-flag values. 0 means no fault. Bit meanings are in the register
+  # map; they have not been observed on this unit yet, so they are shown raw.
+  - platform: modbus_controller
+    modbus_controller_id: heatpump
+    id: s_fault_2074
+    name: "Fault flags 2074 (sensors)"
+    register_type: holding
+    address: 2074
+    value_type: U_WORD
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: grp_faults
+      sorting_weight: 3
+  - platform: modbus_controller
+    modbus_controller_id: heatpump
+    id: s_fault_2075
+    name: "Fault flags 2075 (protection)"
+    register_type: holding
+    address: 2075
+    value_type: U_WORD
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: grp_faults
+      sorting_weight: 4
+  - platform: modbus_controller
+    modbus_controller_id: heatpump
+    id: s_fault_2076
+    name: "Fault flags 2076 (driver board)"
+    register_type: holding
+    address: 2076
+    value_type: U_WORD
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: grp_faults
+      sorting_weight: 5
+  - platform: modbus_controller
+    modbus_controller_id: heatpump
+    id: s_fault_2077
+    name: "Fault flags 2077 (antifreeze, fans)"
+    register_type: holding
+    address: 2077
+    value_type: U_WORD
+    accuracy_decimals: 0
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: grp_faults
+      sorting_weight: 6
+
+  # ------------------------------- Controller ------------------------------
+  - platform: wifi_signal
+    name: "Wifi signal"
+    update_interval: 60s
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: grp_device
+  - platform: uptime
+    name: "Uptime"
+    entity_category: diagnostic
+    web_server:
+      sorting_group_id: grp_device

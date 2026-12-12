@@ -1,0 +1,12 @@
+# Real credentials - never commit
+secrets.yaml
+
+# ESPHome build output
+.esphome/
+
+# Logs written by the tools
+*.log
+
+# Python
+__pycache__/
+*.pyc
