@@ -343,8 +343,25 @@ Version 1.1 compiles but has not been flashed. These are the things it adds that
 - [ ] **Compressor run time** is lost at a controller restart. If restarts turn out to be common, save it hourly.
 - [ ] **Exhaust cut-out and restart band** are now read from 1122 and 1138 and shown on the page. Check the values and the scale on the unit, then compare the restart band with the manual's 1 °C.
 - [ ] **HTTPS for the web page.** ESPHome 2026.12 has the TLS plumbing for its ESP-IDF web server, but the `web_server` component (this page) still declares it needs plain HTTP because its event stream writes to the socket directly, and `captive_portal` does too, so there is no way to switch it on yet. Unlike the recorder, the certificate and key would be compiled in from `secrets.yaml` rather than made on the device. Revisit when `web_server` drops that requirement; until then access is over Tailscale with digest login. If HTTPS is wanted sooner, a Caddy proxy on the PC is the route, and the MCP server would then need a setting to trust its certificate.
+- [ ] **Alerts (ntfy).** About 40 lines of YAML with `http_request`: fault raised, heat pump link lost for more than a few minutes, exhaust temperature within a few degrees of E07, no water flow for far longer than the pump's usual off period. The catch is where ntfy runs: the public ntfy.sh is a cloud service (the project has none so far, though control would stay local), and a self-hosted ntfy needs an always-on box. Decide that first.
+- [ ] **Always-on box?** The same decision settles three things: alerts (self-hosted ntfy), history (a logger polling the page, or the MCP server's `get_status` on a schedule) and any energy logging. Without one, alerts mean ntfy.sh and history stays in the browser tab.
 - [x] **MCP server**: built in `mcp/`, runs on the PC from the Claude desktop app (or Claude Code) over stdio. Needs trying against the controller.
 - [x] **Stale comment in `pool-heater.yaml`** about GPIO21: fixed in version 1.1.
+
+## Future considerations
+
+Ideas looked at on 18 December 2026 and set aside, with the reason, so they aren't re-litigated from scratch.
+
+- **History on the controller's flash.** ESPHome has no component for storing a time series or serving graphs from it; it would be a custom component plus a page, the sort of thing the recorder needed an SD card and its own firmware for. Six events in flash is about the limit of what ESPHome does gracefully. History belongs on a PC or box polling the page.
+- **"Heat added" from water rise × flow.** There is no flow measurement, only a flow switch. The rise measured on this unit was 3.1 to 3.2 °C with the pool pump on low and 1.8 to 1.9 °C on high, so a rated-flow assumption would be out by about 40% depending on pump speed. If figures are wanted, first peek at the map's power registers (2052 to 2068) with `evoheat_peek.py`; on an on/off compressor they may read zero. Real kWh needs a current clamp on a spare ADC pin (ESPHome has a `ct_clamp` platform) or a Modbus power meter on a **second** UART, never on the heat pump's port 3 bus.
+- **Scheduling (overnight setpoint, boost window).** The pool pump timer already gates heating, the pool's thermal mass makes an overnight setpoint change nearly pointless, and every write goes into the board's permanent memory. The panel has its own two timers (registers 1150 to 1161) if a schedule is ever wanted. Not planned.
+- **Modbus error counters, CRC counts, raw register dump on the page.** ESPHome's modbus controller doesn't expose counters, and the link indicator with "Since last reply" covers the practical question. For a raw dump the Python tools remain the way.
+- **"Safety watchdog" that forces a safe state when Modbus goes silent.** Not possible as framed: if Modbus is silent the controller can't write anything, and the heat pump runs on its own regardless, by design. The link indicator and events are the right response; an alert on top needs ntfy.
+- **Web page polish (mobile layout, colours, dark mode).** The ESPHome page is what it is; a custom page is a different project.
+- **Silent-mode or timer registers exposed for writing.** Nothing in the map is called silent mode; the timer registers are untested writes to a board that saves to permanent memory. Not without a reason.
+- **Optional Home Assistant `api:` or MQTT.** Easy to add commented out (`api:` would need `reboot_timeout: 0s` so the board doesn't restart without HA), but nobody is asking for it.
+- **Status LED on the Waveshare board** for link / fault / wifi, readable while standing at the unit. Cheap if the board's LED is on a usable pin; not checked.
+- **DIN-rail case.** Waveshare sells one for this board (91.6 × 23.3 × 58.7 mm). A hardware decision for whoever is at the cabinet.
 
 ## Background
 
