@@ -749,12 +749,14 @@ sensor:
   # ---------------------------------- Today ---------------------------------
   # Compressor run time since midnight, in hours. Not saved across a
   # controller restart (saving it would write flash every minute while
-  # heating); after a restart it counts from the restart.
+  # heating); after a restart it counts from the restart. Counts only while
+  # the heat pump is answering: if the link drops, the compressor sensor keeps
+  # its last value, which must not count as running.
   - platform: duty_time
     id: s_run_today
     name: "Compressor run time today"
     icon: "mdi:timer-outline"
-    sensor: bs_compressor
+    lambda: return id(bs_link).state && id(bs_compressor).state;
     update_interval: 60s
     unit_of_measurement: "h"
     accuracy_decimals: 2
