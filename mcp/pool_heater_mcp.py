@@ -51,7 +51,11 @@ except ImportError:
             pass
 
 SETPOINT_MIN, SETPOINT_MAX, SETPOINT_STEP = 15.0, 38.0, 0.5
-SETTLE_S = 2.0            # how long to wait before reading a write back
+# ESPHome's modbus switch and number publish the requested value as soon as the
+# write is queued, before the heat pump has answered. The controller polls the
+# heat pump every 5 s, so a read-back is only meaningful after the next poll.
+POLL_S = 5.0
+SETTLE_S = POLL_S + 2.0   # how long to wait before reading a write back
 SNAPSHOT_S = 4.0          # how long to wait for the controller's state burst
 
 # Entity names as they appear in esphome/pool-heater.yaml. The web page's
@@ -253,6 +257,14 @@ def _status(snap: dict) -> dict[str, Any]:
     }
 
 
+def _require_link(snap: dict, doing: str) -> None:
+    if _flag(snap, "Heat pump link") is not True:
+        raise ToolError(
+            f"Not {doing}: the controller is reachable but the heat pump is not answering it "
+            f"(Heat pump link is off, state: {_text(snap, 'State')}). Check the RS485 wiring and power."
+        )
+
+
 def _events(snap: dict) -> list[str]:
     text = _text(snap, "Recent events") or ""
     return [p.strip() for p in text.split(" | ") if p.strip()]
@@ -321,20 +333,27 @@ def get_faults() -> dict[str, Any]:
 @_tool(annotations={"readOnlyHint": False, "idempotentHint": True})
 def set_power(on: bool) -> dict[str, Any]:
     """Switch the heat pump on or off (the same as the power button on its
-    panel). Reads the switch back about two seconds later and reports before
-    and after. Switching on does not start heating until the pool pump is
-    running; the unit also waits at least three minutes after any stop."""
+    panel). Refused if the heat pump is not answering the controller. Reads
+    the switch back after the controller's next poll (about seven seconds) and
+    reports before and after; "confirmed" is true only if the heat pump then
+    reported the requested state. Switching on does not start heating until
+    the pool pump is running; the unit also waits at least three minutes
+    after any stop."""
     ctl = _controller()
-    before = _flag(ctl.snapshot(), "Power")
+    snap = ctl.snapshot()
+    _require_link(snap, "switching power")
+    before = _flag(snap, "Power")
     ctl.post("switch", "Power", "turn_on" if on else "turn_off")
     time.sleep(SETTLE_S)
     snap = ctl.snapshot()
     after = _flag(snap, "Power")
+    link = _flag(snap, "Heat pump link") is True
     return {
         "requested": "on" if on else "off",
         "before": None if before is None else ("on" if before else "off"),
         "after": None if after is None else ("on" if after else "off"),
-        "confirmed": after is on,
+        "confirmed": link and after is on,
+        "heat_pump_link": link,
         "state": _text(snap, "State"),
     }
 
@@ -342,9 +361,11 @@ def set_power(on: bool) -> dict[str, Any]:
 @_tool(annotations={"readOnlyHint": False, "idempotentHint": True})
 def set_heating_setpoint(celsius: float) -> dict[str, Any]:
     """Set the heating setpoint in degrees Celsius: 15.0 to 38.0 in steps of
-    0.5. Reads the value back about two seconds later and reports before and
-    after. The heat pump keeps the setting in permanent memory, so only change
-    it when it needs to change."""
+    0.5. Refused if the heat pump is not answering the controller. Reads the
+    value back after the controller's next poll (about seven seconds) and
+    reports before and after; "confirmed" is true only if the heat pump then
+    reported the requested value. The heat pump keeps the setting in permanent
+    memory, so only change it when it needs to change."""
     try:
         value = float(celsius)
     except (TypeError, ValueError):
@@ -355,15 +376,20 @@ def set_heating_setpoint(celsius: float) -> dict[str, Any]:
         raise ToolError("Setpoint must be a multiple of 0.5 °C (for example 30.0 or 30.5).")
     value = round(value * 2) / 2
     ctl = _controller()
-    before = _num(ctl.snapshot(), "Heating setpoint")
+    snap = ctl.snapshot()
+    _require_link(snap, "changing the setpoint")
+    before = _num(snap, "Heating setpoint")
     ctl.post("number", "Heating setpoint", "set", value=f"{value:.1f}")
     time.sleep(SETTLE_S)
-    after = _num(ctl.snapshot(), "Heating setpoint")
+    snap = ctl.snapshot()
+    after = _num(snap, "Heating setpoint")
+    link = _flag(snap, "Heat pump link") is True
     return {
         "requested_c": value,
         "before_c": before,
         "after_c": after,
-        "confirmed": after is not None and abs(after - value) < 0.01,
+        "confirmed": link and after is not None and abs(after - value) < 0.01,
+        "heat_pump_link": link,
     }
 
 

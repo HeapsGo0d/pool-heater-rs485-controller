@@ -272,7 +272,8 @@ switch:
     web_server:
       sorting_group_id: grp_control
       sorting_weight: 1
-    # Noted whichever side changed it, the page or the panel.
+    # Noted whichever side changed it, the page or the panel. Unlike binary
+    # sensors, a switch fires these for its first reading too, hence the guard.
     on_turn_on:
       - lambda: |-
           if (!id(g_power_seen)) { id(g_power_seen) = true; return; }
@@ -327,10 +328,11 @@ binary_sensor:
     device_class: connectivity
     lambda: |-
       return id(g_hp_online) && id(s_fault_2077).has_state();
+    # Binary sensor automations do not fire for the first state after start-up
+    # (ESPHome's trigger_on_initial_state defaults to off), so every call here
+    # is a real change.
     on_state:
       - lambda: |-
-          static bool first = true;
-          if (first) { first = false; if (!x) return; }
           id(add_event)->execute(x ? "Heat pump link up" : "Heat pump link lost", 0);
     web_server:
       sorting_group_id: grp_status
@@ -351,9 +353,7 @@ binary_sensor:
       sorting_weight: 3
     on_state:
       - lambda: |-
-          // Count starts. The first reading after start-up is the state found, not a start.
-          static bool first = true;
-          if (first) { first = false; return; }
+          // Count starts. Not called for the first reading after start-up (see Heat pump link).
           if (!x) return;
           id(g_starts_today) += 1;
           id(s_starts_today).publish_state(id(g_starts_today));
@@ -398,8 +398,6 @@ binary_sensor:
       sorting_weight: 6
     on_state:
       - lambda: |-
-          static bool first = true;
-          if (first) { first = false; return; }
           id(add_event)->execute(x ? "Water flow back" : "No water flow", 0);
 
   # Register 2074 bit 15 is "defrosting" in the register map (map only, not
@@ -413,8 +411,6 @@ binary_sensor:
       return (((int) id(s_fault_2074).state) & 0x8000) != 0;
     on_state:
       - lambda: |-
-          static bool first = true;
-          if (first) { first = false; return; }
           id(add_event)->execute(x ? "Defrost started" : "Defrost ended", 0);
     web_server:
       sorting_group_id: grp_status

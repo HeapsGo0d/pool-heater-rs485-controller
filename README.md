@@ -271,10 +271,12 @@ python evoheat_write.py --port COM8 power on
 |---|---|
 | `get_status` | State line, link, power, mode, setpoint, outputs, water flow, defrosting, all temperatures, today's run time and starts, controller details |
 | `get_faults` | Fault active, active faults by name, last fault, the raw flag registers, recent events |
-| `set_power(on)` | Power on or off, read back after two seconds |
-| `set_heating_setpoint(celsius)` | 15 to 38 °C in 0.5 steps, enforced on the PC side as well as on the controller; read back after two seconds |
+| `set_power(on)` | Power on or off. Refused while the heat pump isn't answering; read back after the controller's next poll (about seven seconds) |
+| `set_heating_setpoint(celsius)` | 15 to 38 °C in 0.5 steps, enforced on the PC side as well as on the controller. Refused while the heat pump isn't answering; read back after the next poll |
 
 It reads by opening the page's event stream (`/events`), which begins with the current value of every entity, so one request gives the whole picture. Writes go to the page's REST API. Nothing else is writable: there is no Modbus code in it and it cannot touch a register the page can't.
+
+A write is only reported as confirmed when, after the controller's next 5-second poll, the heat pump itself reports the requested value and the link is still up. ESPHome shows the requested value on the page as soon as the write is queued, so an earlier read-back would only echo the request.
 
 Setting up, on the PC:
 
@@ -339,6 +341,7 @@ Version 1.1 compiles but has not been flashed. These are the things it adds that
 - [ ] **History** beyond Recent events (about six entries) and the browser tab's graphs: a logger polling the web page's API, or the MCP server's `get_status` on a schedule.
 - [ ] **Compressor run time** is lost at a controller restart. If restarts turn out to be common, save it hourly.
 - [ ] **Exhaust temperature cut-out** for this unit is unknown. The map's E07 (register 1122, 40 to 120 °C) is probably it; a read-only peek would give the value. The restart band (R04, 1138) could be read the same way to check the manual's 1 °C.
+- [ ] **HTTPS for the web page.** ESPHome 2026.12 has the TLS plumbing for its ESP-IDF web server, but the `web_server` component (this page) still declares it needs plain HTTP because its event stream writes to the socket directly, and `captive_portal` does too, so there is no way to switch it on yet. Unlike the recorder, the certificate and key would be compiled in from `secrets.yaml` rather than made on the device. Revisit when `web_server` drops that requirement; until then access is over Tailscale with digest login. If HTTPS is wanted sooner, a Caddy proxy on the PC is the route, and the MCP server would then need a setting to trust its certificate.
 - [x] **MCP server**: built in `mcp/`, runs on the PC from the Claude desktop app (or Claude Code) over stdio. Needs trying against the controller.
 - [x] **Stale comment in `pool-heater.yaml`** about GPIO21: fixed in version 1.1.
 
