@@ -4,7 +4,7 @@ Local control of an **EvoHeat DHP-50R** pool heat pump over RS485 (Modbus RTU), 
 
 An ESP32-S3 running ESPHome sits on the heat pump main board's central-control port (port 3, connector CN13), polls it every 5 seconds and serves a password-protected web page. No Home Assistant and no cloud account are needed.
 
-**Status:** version 1.0 installed and working since 8 December 2026. Live status, power on/off, heating setpoint, fault flags and firmware updates over wifi all work. The MCP server is not built yet (see [TODO](#todo)).
+**Status:** version 1.0 has been installed and working since 8 December 2026. Live status, power on/off, heating setpoint, fault flags and firmware updates over wifi all work. Version 1.1 (18 December 2026) adds "no reply" detection that works after start-up, named fault bits, a defrost indicator, a short event history, the day's compressor run time and starts, controller health figures and the MCP server. It compiles (ESPHome 2026.12.1) but has not been flashed to the unit yet; see [Not yet tested on the unit](#not-yet-tested-on-the-unit).
 
 ## Repository layout
 
@@ -15,6 +15,8 @@ An ESP32-S3 running ESPHome sits on the heat pump main board's central-control p
 | `tools/evoheat_scan.py` | Read-only Modbus probe: passive listen, address scan, register dump |
 | `tools/evoheat_peek.py` | Read-only: read any register(s). Needs `evoheat_scan.py` beside it |
 | `tools/evoheat_write.py` | Guarded write tool: power, mode and setpoints only, with confirm and read-back |
+| `mcp/pool_heater_mcp.py` | MCP server so Claude can read and control the heater through the web page. See [MCP server](#mcp-server) |
+| `mcp/settings.json.example` | Template for the MCP server's settings (address and web login). Copy to `settings.json` and fill in |
 | `docs/302020_00000028_communication_protocol.xls` | The manufacturer's register map. The "PC1002 with Centralized" sheet is the one this unit follows |
 | `docs/Gullberg_Janson_poolVP_Modbus.pdf` | A scanned English copy of much of the same map from another brand of pool heat pump (3 pages, image only) |
 
@@ -92,6 +94,7 @@ The register map comes from the "PC1002 with Centralized" sheet of [`docs/302020
 | 1013 | Current setting temperature | Follows the panel, but with the same lag as 1011. heatpumps4pools reported that writing it didn't work. Not used |
 | 1016 | Inlet water temperature | Confirmed on port 3 (read 0.0 on the panel bus). The controller uses 2046 instead |
 | 1135 / 1136 / 1137 | R01 cooling / R02 heating / R03 auto setpoint | 1136 write confirmed (setpoint test, panel followed) |
+| 1122 / 1138 | E07 exhaust temperature cut-out (map range 40 to 120 °C) / R04 restart band (map 0.0 to 10.0 °C) | Read-only on the page from version 1.1, polled once a minute. Never read before; the scale is assumed to be tenths of a degree like the other temperatures |
 | 1140 to 1143 | Setpoint limits: cooling low/high, heating low/high | Heating limits read 15.0 / 38.0 °C. Used by `evoheat_write.py` |
 | 1148 | H37 central control address | Read 0 on port 3 and 1 on the panel bus. Treated as unreliable |
 | 2011 / 2012 | Status on/off / running mode | 2011 trails by about a minute. 2012 read 0 only on the first read after power-up and 1 thereafter, even fully off; it looks like "mode of the last run". Neither is used for "is it running" |
@@ -99,7 +102,7 @@ The register map comes from the "PC1002 with Centralized" sheet of [`docs/302020
 | 2020 to 2023 | EEV output, compressor frequency, compressor current, IPM temperature | EEV reads about 250 at rest. Frequency and current read 0 (on/off compressor). IPM reads 64986, probably a "no reading" marker (not confirmed). Not used |
 | 2034 | Switch inputs, 1 = open, 0 = closed: bit 0 high-pressure switch, bit 1 low-pressure switch, **bit 2 water flow switch**, bit 3 remote on/off, bit 4 mode remote, bit 5 master/slave | Bit 2 confirmed 4 December 2026: clear with the pool pump running, set about 30 s after it stops, so flow = bit **not** set. Bits 4 and 5 read set (open) in every read; their names are map only. Bits 0, 1 and 3 read clear |
 | 2045 to 2051 | T01 suction, T02 water in, T03 water out, T04 coil, T05 ambient, T06 exhaust, T07 compressor current | Confirmed (T01 to T06) |
-| 2074 to 2077 | Fault flags. Bit names below | All four read 0 with no fault. Bit meanings are map only; no fault has been captured yet |
+| 2074 to 2077 | Fault flags. Bit names below | All four read 0 with no fault. Bit meanings are map only; no fault has been captured yet. Version 1.1 names the set bits on the page ("Active faults") and shows 2074 bit 15 as "Defrosting" rather than a fault |
 | 2083 / 2084 | Main board version / software code | Confirmed (27 = 2.7, 569) |
 
 ### Other registers in the map (never read or written on this unit)
@@ -113,8 +116,6 @@ All map only. Listed because they answer questions that came up; none is used by
 | 1081 to 1084 (P01 to P04) | Water pump mode (normal/special/interval), interval, run time, pump run before compressor | |
 | 1101 to 1112 (D01 to D10) | Defrost settings | |
 | 1116 to 1126 (E01 to E12) | Expansion valve settings | |
-| 1122 (E07) | Setting temperature of exhaust temperature | 40 to 120 °C |
-| 1138 (R04) | Return difference for starting the unit | 0.0 to 10.0 °C |
 | 1139 (R05) | Shutdown temperature difference at constant temperature | 0.0 to 10.0 °C |
 | 1144 (H34) | Ambient temperature for stopping the heat pump | −30 to 15 °C |
 | 1145 (H03) | Temperature unit | 0 °C, 1 °F |
@@ -131,7 +132,7 @@ From the XLS. The panel codes are the map's; whether they match the codes in Evo
 - **2076:** inverter and power faults (input over-voltage, sampling voltage, F12, F19, F28, F27, F15, F16, F24, F22, input over-current, F25, IPM protection, DC fan driver board, pressure sensor PP, F26). On an on/off compressor most of these shouldn't apply.
 - **2077:** bit 0 antifreeze, 1 antifreeze in heating mode, 2 EC fan feedback, 3 fan motor 1, 4 fan motor 2, 5 DC fan communication.
 
-Two consequences, both untested: the daily pump-off should show as 2074 bit 9 (E03), and a defrost would show as 2074 bit 15. The controller treats any non-zero bit as "Fault active", so a defrost would read as a fault on the page.
+Two consequences, both untested: the daily pump-off should show as 2074 bit 9 (E03), and a defrost would show as 2074 bit 15. Version 1.0 treated any non-zero bit as "Fault active", so a defrost would have read as a fault. Version 1.1 leaves bit 15 out of "Fault active" and shows it as "Defrosting"; the first real pump-off and the first cold morning will show whether the map is right.
 
 ### Where the documents disagree
 
@@ -164,30 +165,42 @@ Dates are December 2026. All captures used the USB adapter and `evoheat_scan.py`
 - **Writes are limited** to 1011 (power), 1012 (mode) and 1135 to 1137 (setpoints). The register map also exposes compressor, expansion valve and defrost settings that could damage the unit; nothing here writes them.
 - **Mode is read-only.** A mode write was never tested, a wrong mode could put a pool heater into cooling, and cooling is never used.
 - **"Running" comes from the outputs register (2019)**, which reacts immediately, not from 1011 or 2011, which lag.
-- **History** is a later addition: a logger polling the web page's API.
+- **"No reply" is detected by the modbus controller, not guessed from stale values.** ESPHome keeps the last value of every sensor when the device stops answering, so version 1.0 could only say "No reply" before the first reply after a controller start. Version 1.1 uses the modbus controller's offline detection (three unanswered polls) to drive a "Heat pump link" indicator and the State line.
+- **Events and the day's figures live on the controller**, saved in its flash, because there is no other computer always on. Flash writes are batched to at most one a minute and these values change a few times a day, so wear is not a concern. The one figure that would change every minute (compressor run time) is not saved.
+- **The MCP server is a thin client of the web page.** It has no Modbus code and can only do what the page can do: read, switch power, set the heating setpoint. Mode stays read-only there too.
+- **History** beyond the event list is still a later addition: a logger polling the web page's API, or the MCP server's `get_status` on a schedule.
 
 ## The web page
 
-Sections: **Control** (power switch; heating setpoint 15 to 38 °C in 0.5 steps), **Status** (plain-language state, compressor, fan, pump output, water flow, mode), **Temperatures** (water in, water out, the rise between them, ambient, suction, coil, exhaust), **Faults** (fault active, last fault with date and time, the four raw flag registers) and **Controller** (IP address, wifi signal, uptime, restart). The page also has a live debug log and a browser OTA upload, both behind the same login.
+Sections: **Control** (power switch; heating setpoint 15 to 38 °C in 0.5 steps), **Status** (plain-language state, heat pump link, compressor, fan, pump output, water flow, defrosting, mode), **Temperatures** (water in, water out, the rise between them, ambient, suction, coil, exhaust, and two settings read from the heat pump: the exhaust cut-out E07 and the restart band R04), **Today** (compressor run time and starts since midnight), **Faults** (fault active, active faults by name, last fault with date and time, the four raw flag registers), **Events** (recent events, newest first) and **Controller** (IP address, wifi signal, uptime, seconds since the heat pump last replied, reset reason, free memory, longest loop time, restart). The page also has a live debug log and a browser OTA upload, both behind the same login.
+
+**Heat pump link** is on while the heat pump answers the 5-second polls. After three unanswered polls in a row (`max_cmd_retries: 2`) it goes off, State reads "No reply from heat pump", and the other values stop changing: they are the last ones seen, not current readings. It comes back on with the first reply. Both changes are noted in Recent events.
 
 The State line is worked out in this order:
 
 1. No reply from the heat pump
 2. **On, no water flow**: switched on but the flow switch is open. This is the normal daily case when the pool pump timer stops: the unit raises E03 and restarts by itself when flow returns. It is checked before "Fault" so the daily pump-off doesn't read as a fault. Fault active and Last fault still record it.
 3. Fault
-4. Heating (compressor on)
-5. Starting (fan on)
-6. Pump running on
-7. On, idle
-8. Off
+4. Defrosting (2074 bit 15; map only, never seen on this unit yet)
+5. Heating (compressor on)
+6. Starting (fan on)
+7. Pump running on
+8. On, idle
+9. Off
 
 Trade-off: if an unrelated fault happens at the same moment as a loss of flow, State still says "On, no water flow". Check Fault active and the flag values if the heater doesn't restart once the pump comes back.
 
-The controller only writes to the heat pump when you press something on the page. The 5-second poll is reads only. If an automation is added later, it should write only when a value needs to change, as the board saves settings to permanent memory.
+**Active faults** lists the set bits of registers 2074 to 2077 by the names in [Fault flags](#fault-flags-map-only), for example "E03 water flow failure". A bit the map doesn't name shows as "2077 bit 6". The names have never been confirmed on this unit; the raw flag values are still shown beside it. Bit 15 of 2074 is treated as "Defrosting" rather than a fault. **Last fault** records the date, time, names and raw flags of the most recent fault, and is kept across controller restarts.
+
+**Recent events** is a one-line history, newest first, of about the last six things worth knowing afterwards: controller started (with the reset reason, such as power on, software restart or brownout, stamped with the actual start time once the clock is known), heat pump link up or lost, power on or off (whether from the page or the panel), setpoint changes (likewise), no water flow and flow back, a fault raised (by name) and cleared, defrost started and ended, wifi dropped and back, and a firmware update starting. Compressor starts and stops are deliberately not listed, as several a day would push everything else out; see Today instead. The list is saved in the controller's flash, so it survives a restart and a power cut. The same lines go to the debug log with the tag `events`.
+
+**Today** shows the compressor's run time since midnight (hours, two decimals, from the outputs register, so it is actual compressor time rather than time switched on; it stops counting while the heat pump link is down) and the number of compressor starts. Both reset at midnight Adelaide time. Starts are saved across controller restarts; run time is not (saving it would write flash every minute while heating), so after a restart it counts from the restart. If the controller starts on a new day, both are reset at the first clock sync.
+
+The controller only writes to the heat pump when you press something on the page or call the MCP server's two write tools. The 5-second poll is reads only. If an automation is added later, it should write only when a value needs to change, as the board saves settings to permanent memory.
 
 ## Set up and flash
 
-These steps are for Windows with Python already installed. They were used for the install on 7 to 8 December 2026 with ESPHome 2026.11.2.
+These steps are for Windows with Python already installed. They were used for the install on 7 to 8 December 2026 with ESPHome 2026.11.2. Version 1.1 was compiled with ESPHome 2026.12.1.
 
 1. Install ESPHome:
    ```
@@ -249,6 +262,41 @@ python evoheat_write.py --port COM8 power on
 
 `evoheat_write.py` refuses any register other than 1011, 1012 and 1135 to 1137, refuses setpoints outside 15 to 38 °C or the unit's own limits, asks you to type `yes` before every write, never re-sends a write automatically, and reads the value back to confirm it.
 
+## MCP server
+
+`mcp/pool_heater_mcp.py` lets Claude read and control the heat pump. It runs on the PC (wherever Claude runs), not on the ESP32, and talks to the controller's web page over the local network or the VPN. It has four tools:
+
+| Tool | What it does |
+|---|---|
+| `get_status` | State line, link, power, mode, setpoint, outputs, water flow, defrosting, all temperatures, the E07 and R04 settings, today's run time and starts, controller details |
+| `get_faults` | Fault active, active faults by name, last fault, the raw flag registers, recent events |
+| `set_power(on)` | Power on or off. Refused while the heat pump isn't answering; read back after the controller's next poll (about seven seconds) |
+| `set_heating_setpoint(celsius)` | 15 to 38 °C in 0.5 steps, enforced on the PC side as well as on the controller. Refused while the heat pump isn't answering; read back after the next poll |
+
+It reads by opening the page's event stream (`/events`), which begins with the current value of every entity, so one request gives the whole picture. Writes go to the page's REST API. Nothing else is writable: there is no Modbus code in it and it cannot touch a register the page can't.
+
+A write is only reported as confirmed when, after the controller's next 5-second poll, the heat pump itself reports the requested value and the link is still up. ESPHome shows the requested value on the page as soon as the write is queued, so an earlier read-back would only echo the request.
+
+Setting up, on the PC:
+
+1. `python -m pip install mcp` (Python 3.10 or later).
+2. Copy `mcp/settings.json.example` to `mcp/settings.json` and fill in the controller's address (`pool-heater.local`, or its IP address if that doesn't resolve) and the `web_username` and `web_password` from `secrets.yaml`. The file is in `.gitignore`.
+3. Check it: `python mcp\pool_heater_mcp.py --check` prints the status as JSON and exits.
+4. For the Claude desktop app, add it to `claude_desktop_config.json` (Settings > Developer > Edit Config) and restart the app:
+   ```json
+   {
+     "mcpServers": {
+       "pool-heater": {
+         "command": "python",
+         "args": ["C:\\path\\to\\pool-heater-rs485-controller\\mcp\\pool_heater_mcp.py"]
+       }
+     }
+   }
+   ```
+   For Claude Code instead: `claude mcp add pool-heater -- python C:\path\to\mcp\pool_heater_mcp.py`.
+
+It has been tested against a stand-in for the controller (digest login, event stream, both forms of entity URL that ESPHome has used) and over the MCP protocol with the SDK's own client, but not yet against the real controller.
+
 ## Reading the numbers
 
 - **Water temperature rise** is the quickest health check. EvoHeat's quick start guide gives a target of about 2 °C. On this unit it was 3.1 to 3.2 °C with the pool pump on low and 1.8 to 1.9 °C on high. A slow creep upward over weeks suggests a dirty filter or basket.
@@ -268,16 +316,52 @@ python evoheat_write.py --port COM8 power on
 - **Web page says "No reply from heat pump":** check the A/B wiring and that nothing else is polling port 3. With a fresh board, the transmit-enable pin (GPIO21) was the first suspect; it is now confirmed correct.
 - **Python on Windows:** install with `winget install Python.Python.3.12` (native Windows Python, not WSL2). If `python` opens the Microsoft Store, turn off the `python.exe` and `python3.exe` App execution aliases in Windows settings.
 
+## Not yet tested on the unit
+
+Version 1.1 compiles but has not been flashed. These are the things it adds that only the unit can prove:
+
+- **Heat pump link** going off when the heat pump stops answering, and State reading "No reply from heat pump" (isolate the heat pump, or lift the A/B wires with the power off), then coming back.
+- **Active faults** naming the daily pump-off as "E03 water flow failure" with 2074 reading 512. This confirms the E03 bit and the decoder together.
+- **Defrosting** showing on a cold morning rather than "Fault".
+- **Recent events** and **Last fault** still being there after "Restart controller", and after a power cut.
+- The start-up event appearing once the clock is set, stamped with the start time and the reset reason.
+- **Today** resetting at midnight, and at the first clock sync when the controller starts on a new day.
+- Power and setpoint changes made at the panel appearing as events (with the usual lag of up to two minutes).
+- Memory: "Memory free, lowest" on the Controller section should settle and stay put over a day. The additions are small, but watch it.
+- **Exhaust cut-out (E07)** and **Restart band (R04)**: first ever reads of 1122 and 1138. Expect something like 100 °C and 1.0 °C (the manual says the unit restarts 1 °C below setpoint). A value near 10 for E07 means the register is in whole degrees, not tenths.
+- **Since last reply** sitting under 6 s, and climbing when the link is lost.
+- The MCP server against the real controller: the digest login over the event stream, and the two write tools.
+
 ## TODO
 
-- [ ] **MCP server.** Planned as a small Python server on the PC calling the web page's API, with four tools: get status, get faults, set power, set heating setpoint (15 to 38 °C enforced on the PC side too). Address, username and password to come from a local settings file. Open question from the chat: launched from the Claude desktop app on the PC, or elsewhere.
-- [ ] **Confirm the fault bits.** The map now gives names for every bit in 2074 to 2077 (see [Fault flags](#fault-flags-map-only)). Capture the Faults section during the daily pump-off to check 2074 bit 9 (E03), then name the bits on the web page.
-- [ ] **Defrost reads as a fault.** Per the map, 2074 bit 15 is "defrosting", not a fault, but "Fault active" counts any non-zero bit. If that's confirmed, mask bit 15 out of "Fault active" and show it as a Defrosting indicator instead.
+- [ ] **Try version 1.1 on the unit** and tick off the list above.
+- [ ] **Confirm the fault bits.** The page now names them; capture the Faults section during the daily pump-off to check 2074 bit 9 (E03).
+- [ ] **Defrost** is implemented from the map (2074 bit 15 shown as Defrosting, left out of Fault active). Confirm it on a cold morning.
 - [ ] **Register 2034 bits 4 and 5** are set in every read. The map calls them the mode remote and master/slave switch inputs (1 = open). Ignored for now.
 - [ ] **Mode control** is read-only. A mode write has never been tested, and cooling isn't used.
-- [ ] **Stale comment in `pool-heater.yaml`:** the RS485 section still says GPIO21 (transmit enable) is unverified. The install on 8 December 2026 proved GPIO17, GPIO18 and GPIO21 are all correct. Left as is so the file matches what is running on the unit.
-- [ ] **History** beyond the browser tab's graphs: a later nice-to-have.
-- [ ] **Exhaust temperature cut-out** for this unit is unknown. The map's E07 (register 1122, 40 to 120 °C) is probably it; a read-only peek would give the value. The restart band (R04, 1138) could be read the same way to check the manual's 1 °C.
+- [ ] **History** beyond Recent events (about six entries) and the browser tab's graphs: a logger polling the web page's API, or the MCP server's `get_status` on a schedule.
+- [ ] **Compressor run time** is lost at a controller restart. If restarts turn out to be common, save it hourly.
+- [ ] **Exhaust cut-out and restart band** are now read from 1122 and 1138 and shown on the page. Check the values and the scale on the unit, then compare the restart band with the manual's 1 °C.
+- [ ] **HTTPS for the web page.** ESPHome 2026.12 has the TLS plumbing for its ESP-IDF web server, but the `web_server` component (this page) still declares it needs plain HTTP because its event stream writes to the socket directly, and `captive_portal` does too, so there is no way to switch it on yet. Unlike the recorder, the certificate and key would be compiled in from `secrets.yaml` rather than made on the device. Revisit when `web_server` drops that requirement; until then access is over Tailscale with digest login. If HTTPS is wanted sooner, a Caddy proxy on the PC is the route, and the MCP server would then need a setting to trust its certificate.
+- [ ] **Alerts (ntfy).** About 40 lines of YAML with `http_request`: fault raised, heat pump link lost for more than a few minutes, exhaust temperature within a few degrees of E07, no water flow for far longer than the pump's usual off period. The catch is where ntfy runs: the public ntfy.sh is a cloud service (the project has none so far, though control would stay local), and a self-hosted ntfy needs an always-on box. Decide that first.
+- [ ] **Always-on box?** The same decision settles three things: alerts (self-hosted ntfy), history (a logger polling the page, or the MCP server's `get_status` on a schedule) and any energy logging. Without one, alerts mean ntfy.sh and history stays in the browser tab.
+- [x] **MCP server**: built in `mcp/`, runs on the PC from the Claude desktop app (or Claude Code) over stdio. Needs trying against the controller.
+- [x] **Stale comment in `pool-heater.yaml`** about GPIO21: fixed in version 1.1.
+
+## Future considerations
+
+Ideas looked at on 18 December 2026 and set aside, with the reason, so they aren't re-litigated from scratch.
+
+- **History on the controller's flash.** ESPHome has no component for storing a time series or serving graphs from it; it would be a custom component plus a page, the sort of thing the recorder needed an SD card and its own firmware for. Six events in flash is about the limit of what ESPHome does gracefully. History belongs on a PC or box polling the page.
+- **"Heat added" from water rise × flow.** There is no flow measurement, only a flow switch. The rise measured on this unit was 3.1 to 3.2 °C with the pool pump on low and 1.8 to 1.9 °C on high, so a rated-flow assumption would be out by about 40% depending on pump speed. If figures are wanted, first peek at the map's power registers (2052 to 2068) with `evoheat_peek.py`; on an on/off compressor they may read zero. Real kWh needs a current clamp on a spare ADC pin (ESPHome has a `ct_clamp` platform) or a Modbus power meter on a **second** UART, never on the heat pump's port 3 bus.
+- **Scheduling (overnight setpoint, boost window).** The pool pump timer already gates heating, the pool's thermal mass makes an overnight setpoint change nearly pointless, and every write goes into the board's permanent memory. The panel has its own two timers (registers 1150 to 1161) if a schedule is ever wanted. Not planned.
+- **Modbus error counters, CRC counts, raw register dump on the page.** ESPHome's modbus controller doesn't expose counters, and the link indicator with "Since last reply" covers the practical question. For a raw dump the Python tools remain the way.
+- **"Safety watchdog" that forces a safe state when Modbus goes silent.** Not possible as framed: if Modbus is silent the controller can't write anything, and the heat pump runs on its own regardless, by design. The link indicator and events are the right response; an alert on top needs ntfy.
+- **Web page polish (mobile layout, colours, dark mode).** The ESPHome page is what it is; a custom page is a different project.
+- **Silent-mode or timer registers exposed for writing.** Nothing in the map is called silent mode; the timer registers are untested writes to a board that saves to permanent memory. Not without a reason.
+- **Optional Home Assistant `api:` or MQTT.** Easy to add commented out (`api:` would need `reboot_timeout: 0s` so the board doesn't restart without HA), but nobody is asking for it.
+- **Status LED on the Waveshare board** for link / fault / wifi, readable while standing at the unit. Cheap if the board's LED is on a usable pin; not checked.
+- **DIN-rail case.** Waveshare sells one for this board (91.6 × 23.3 × 58.7 mm). A hardware decision for whoever is at the cabinet.
 
 ## Background
 
