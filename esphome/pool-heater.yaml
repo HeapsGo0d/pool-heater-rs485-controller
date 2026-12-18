@@ -7,7 +7,8 @@
 # Version 1.1: "No reply" detection that also works after start-up, named
 #              fault bits, defrost shown separately from faults, a short
 #              event history that survives restarts, compressor run time and
-#              starts for the day, controller health figures.
+#              starts for the day, controller health figures. Installed
+#              19 December 2026.
 #
 # Wiring, CN13 on the heat pump main board -> Waveshare board:
 #     V   (12V)  -> power terminal +
@@ -126,14 +127,7 @@ time:
         - lambda: |-
             auto t = id(clock_sntp).now();
             if (!t.is_valid()) return;
-            // The start-up event is written once the clock is known, stamped
-            // with the real start time (now minus the time since start-up).
-            if (!id(g_boot_logged)) {
-              id(g_boot_logged) = true;
-              std::string why = id(ts_reset_reason).has_state() ? id(ts_reset_reason).state
-                                                                : std::string("unknown reason");
-              id(add_event)->execute("Controller started: " + why, (int) (millis() / 1000));
-            }
+            id(log_boot)->execute();
             // The "today" figures are saved across restarts; drop them if the
             // saved day is not today.
             if (id(g_stats_day) != (int) t.day_of_year) {
@@ -195,10 +189,24 @@ globals:
     initial_value: '0'
 
 # --------------------------------- Events ----------------------------------
+# The start-up event needs both the clock (for its time stamp) and the reset
+# reason, which the debug component publishes a little after start-up. Called
+# from both; whichever comes second writes the event, stamped with the real
+# start time (now minus the time since start-up).
+script:
+  - id: log_boot
+    mode: single
+    then:
+      - lambda: |-
+          if (id(g_boot_logged)) return;
+          if (!id(clock_sntp).now().is_valid() || !id(ts_reset_reason).has_state()) return;
+          id(g_boot_logged) = true;
+          id(add_event)->execute("Controller started: " + id(ts_reset_reason).state,
+                                 (int) (millis() / 1000));
+
 # A one-line history, newest first, kept to about 250 characters (six or so
 # entries) so it fits in the saved value above. age_s is how many seconds ago
 # the event happened; 0 means now.
-script:
   - id: add_event
     mode: queued
     parameters:
@@ -589,6 +597,8 @@ text_sensor:
       id: ts_reset_reason
       name: "Reset reason"
       entity_category: diagnostic
+      on_value:
+        - script.execute: log_boot
       web_server:
         sorting_group_id: grp_device
         sorting_weight: 8
@@ -687,15 +697,16 @@ sensor:
       sorting_weight: 7
 
   # Two settings from the register map, read-only, polled once a minute.
-  # Never read on this unit before version 1.1. Both are assumed to be in
-  # tenths of a degree like every other temperature here; if E07 shows a value
-  # near 4 to 12 instead of 40 to 120, the register is in whole degrees and the
-  # multiply filter should go.
+  # First read on this unit on 19 December 2026: E07 = 66.0 °C, R04 = 1.0 °C,
+  # so both are in tenths of a degree. E07 sits in the map's expansion valve
+  # block (E01 to E12) and is most likely the valve's target discharge
+  # temperature, not a safety cut-out; the high-discharge trip point is not
+  # known.
   - platform: modbus_controller
     modbus_controller_id: heatpump_settings
-    id: s_exhaust_limit
-    name: "Exhaust cut-out (E07)"
-    icon: "mdi:thermometer-alert"
+    id: s_exhaust_target
+    name: "Exhaust target (E07)"
+    icon: "mdi:thermometer-auto"
     register_type: holding
     address: 1122
     value_type: S_WORD

@@ -4,7 +4,7 @@ Local control of an **EvoHeat DHP-50R** pool heat pump over RS485 (Modbus RTU), 
 
 An ESP32-S3 running ESPHome sits on the heat pump main board's central-control port (port 3, connector CN13), polls it every 5 seconds and serves a password-protected web page. No Home Assistant and no cloud account are needed.
 
-**Status:** version 1.0 has been installed and working since 8 December 2026. Live status, power on/off, heating setpoint, fault flags and firmware updates over wifi all work. Version 1.1 (18 December 2026) adds "no reply" detection that works after start-up, named fault bits, a defrost indicator, a short event history, the day's compressor run time and starts, controller health figures and the MCP server. It compiles (ESPHome 2026.12.1) but has not been flashed to the unit yet; see [Not yet tested on the unit](#not-yet-tested-on-the-unit).
+**Status:** version 1.0 has been installed and working since 8 December 2026. Live status, power on/off, heating setpoint, fault flags and firmware updates over wifi all work. Version 1.1 (installed 19 December 2026) adds "no reply" detection that works after start-up, named fault bits, a defrost indicator, a short event history, the day's compressor run time and starts, controller health figures and the MCP server. Its first read confirmed the E03 fault bit; see [Not yet tested on the unit](#not-yet-tested-on-the-unit) for what remains.
 
 ## Repository layout
 
@@ -94,7 +94,7 @@ The register map comes from the "PC1002 with Centralized" sheet of [`docs/302020
 | 1013 | Current setting temperature | Follows the panel, but with the same lag as 1011. heatpumps4pools reported that writing it didn't work. Not used |
 | 1016 | Inlet water temperature | Confirmed on port 3 (read 0.0 on the panel bus). The controller uses 2046 instead |
 | 1135 / 1136 / 1137 | R01 cooling / R02 heating / R03 auto setpoint | 1136 write confirmed (setpoint test, panel followed) |
-| 1122 / 1138 | E07 exhaust temperature cut-out (map range 40 to 120 °C) / R04 restart band (map 0.0 to 10.0 °C) | Read-only on the page from version 1.1, polled once a minute. Never read before; the scale is assumed to be tenths of a degree like the other temperatures |
+| 1122 / 1138 | E07 "setting temperature of exhaust temperature" (map range 40 to 120 °C) / R04 restart band (map 0.0 to 10.0 °C) | Read-only on the page from version 1.1, polled once a minute. First read 19 December 2026: 66.0 °C and 1.0 °C, so both are in tenths. E07 is in the map's expansion valve block, so it is most likely the valve's target discharge temperature rather than a safety cut-out; shown as "Exhaust target". R04 matches the manual's 1 °C |
 | 1140 to 1143 | Setpoint limits: cooling low/high, heating low/high | Heating limits read 15.0 / 38.0 °C. Used by `evoheat_write.py` |
 | 1148 | H37 central control address | Read 0 on port 3 and 1 on the panel bus. Treated as unreliable |
 | 2011 / 2012 | Status on/off / running mode | 2011 trails by about a minute. 2012 read 0 only on the first read after power-up and 1 thereafter, even fully off; it looks like "mode of the last run". Neither is used for "is it running" |
@@ -102,7 +102,7 @@ The register map comes from the "PC1002 with Centralized" sheet of [`docs/302020
 | 2020 to 2023 | EEV output, compressor frequency, compressor current, IPM temperature | EEV reads about 250 at rest. Frequency and current read 0 (on/off compressor). IPM reads 64986, probably a "no reading" marker (not confirmed). Not used |
 | 2034 | Switch inputs, 1 = open, 0 = closed: bit 0 high-pressure switch, bit 1 low-pressure switch, **bit 2 water flow switch**, bit 3 remote on/off, bit 4 mode remote, bit 5 master/slave | Bit 2 confirmed 4 December 2026: clear with the pool pump running, set about 30 s after it stops, so flow = bit **not** set. Bits 4 and 5 read set (open) in every read; their names are map only. Bits 0, 1 and 3 read clear |
 | 2045 to 2051 | T01 suction, T02 water in, T03 water out, T04 coil, T05 ambient, T06 exhaust, T07 compressor current | Confirmed (T01 to T06) |
-| 2074 to 2077 | Fault flags. Bit names below | All four read 0 with no fault. Bit meanings are map only; no fault has been captured yet. Version 1.1 names the set bits on the page ("Active faults") and shows 2074 bit 15 as "Defrosting" rather than a fault |
+| 2074 to 2077 | Fault flags. Bit names below | All four read 0 with no fault. **2074 bit 9 (E03) confirmed** 19 December 2026 during the daily pump-off (2074 = 512), with **2075 bit 3** ("water flow lockout", 2075 = 8) set at the same time; whether that bit stops the automatic restart when flow returns is not yet known. Other bit meanings are map only. Version 1.1 names the set bits on the page ("Active faults") and shows 2074 bit 15 as "Defrosting" rather than a fault |
 | 2083 / 2084 | Main board version / software code | Confirmed (27 = 2.7, 569) |
 
 ### Other registers in the map (never read or written on this unit)
@@ -172,7 +172,7 @@ Dates are December 2026. All captures used the USB adapter and `evoheat_scan.py`
 
 ## The web page
 
-Sections: **Control** (power switch; heating setpoint 15 to 38 °C in 0.5 steps), **Status** (plain-language state, heat pump link, compressor, fan, pump output, water flow, defrosting, mode), **Temperatures** (water in, water out, the rise between them, ambient, suction, coil, exhaust, and two settings read from the heat pump: the exhaust cut-out E07 and the restart band R04), **Today** (compressor run time and starts since midnight), **Faults** (fault active, active faults by name, last fault with date and time, the four raw flag registers), **Events** (recent events, newest first) and **Controller** (IP address, wifi signal, uptime, seconds since the heat pump last replied, reset reason, free memory, longest loop time, restart). The page also has a live debug log and a browser OTA upload, both behind the same login.
+Sections: **Control** (power switch; heating setpoint 15 to 38 °C in 0.5 steps), **Status** (plain-language state, heat pump link, compressor, fan, pump output, water flow, defrosting, mode), **Temperatures** (water in, water out, the rise between them, ambient, suction, coil, exhaust, and two settings read from the heat pump: the expansion valve's exhaust target E07 and the restart band R04), **Today** (compressor run time and starts since midnight), **Faults** (fault active, active faults by name, last fault with date and time, the four raw flag registers), **Events** (recent events, newest first) and **Controller** (IP address, wifi signal, uptime, seconds since the heat pump last replied, reset reason, free memory, longest loop time, restart). The page also has a live debug log and a browser OTA upload, both behind the same login.
 
 **Heat pump link** is on while the heat pump answers the 5-second polls. After three unanswered polls in a row (`max_cmd_retries: 2`) it goes off, State reads "No reply from heat pump", and the other values stop changing: they are the last ones seen, not current readings. It comes back on with the first reply. Both changes are noted in Recent events.
 
@@ -268,7 +268,7 @@ python evoheat_write.py --port COM8 power on
 
 | Tool | What it does |
 |---|---|
-| `get_status` | State line, link, power, mode, setpoint, outputs, water flow, defrosting, all temperatures, the E07 and R04 settings, today's run time and starts, controller details |
+| `get_status` | State line, link, power, mode, setpoint, outputs, water flow, defrosting, all temperatures, the E07 (exhaust target) and R04 (restart band) settings, today's run time and starts, controller details |
 | `get_faults` | Fault active, active faults by name, last fault, the raw flag registers, recent events |
 | `set_power(on)` | Power on or off. Refused while the heat pump isn't answering; read back after the controller's next poll (about seven seconds) |
 | `set_heating_setpoint(celsius)` | 15 to 38 °C in 0.5 steps, enforced on the PC side as well as on the controller. Refused while the heat pump isn't answering; read back after the next poll |
@@ -320,15 +320,18 @@ It has been tested against a stand-in for the controller (digest login, event st
 
 Version 1.1 compiles but has not been flashed. These are the things it adds that only the unit can prove:
 
+Confirmed at the install on 19 December 2026: Heat pump link on with "Since last reply" at 1 s; Active faults reading "E03 water flow failure, water flow lockout" (flags 512 / 8 / 0 / 0) during the daily pump-off, which confirms the E03 bit and the decoder; E07 and R04 reading 66.0 °C and 1.0 °C (tenths scale confirmed); Recent events and Last fault written with real times; memory free 251 KB a minute after start.
+
+Still to see:
+
 - **Heat pump link** going off when the heat pump stops answering, and State reading "No reply from heat pump" (isolate the heat pump, or lift the A/B wires with the power off), then coming back.
-- **Active faults** naming the daily pump-off as "E03 water flow failure" with 2074 reading 512. This confirms the E03 bit and the decoder together.
+- **2075 bit 3 ("water flow lockout")** clearing and the unit restarting by itself when the pool pump comes back on.
 - **Defrosting** showing on a cold morning rather than "Fault".
 - **Recent events** and **Last fault** still being there after "Restart controller", and after a power cut.
-- The start-up event appearing once the clock is set, stamped with the start time and the reset reason.
+- The start-up event carrying the reset reason (the first install wrote "unknown reason" because the reason is published a little after the clock syncs; fixed afterwards so the event waits for both).
 - **Today** resetting at midnight, and at the first clock sync when the controller starts on a new day.
 - Power and setpoint changes made at the panel appearing as events (with the usual lag of up to two minutes).
 - Memory: "Memory free, lowest" on the Controller section should settle and stay put over a day. The additions are small, but watch it.
-- **Exhaust cut-out (E07)** and **Restart band (R04)**: first ever reads of 1122 and 1138. Expect something like 100 °C and 1.0 °C (the manual says the unit restarts 1 °C below setpoint). A value near 10 for E07 means the register is in whole degrees, not tenths.
 - **Since last reply** sitting under 6 s, and climbing when the link is lost.
 - The MCP server against the real controller: the digest login over the event stream, and the two write tools.
 
@@ -341,7 +344,7 @@ Version 1.1 compiles but has not been flashed. These are the things it adds that
 - [ ] **Mode control** is read-only. A mode write has never been tested, and cooling isn't used.
 - [ ] **History** beyond Recent events (about six entries) and the browser tab's graphs: a logger polling the web page's API, or the MCP server's `get_status` on a schedule.
 - [ ] **Compressor run time** is lost at a controller restart. If restarts turn out to be common, save it hourly.
-- [ ] **Exhaust cut-out and restart band** are now read from 1122 and 1138 and shown on the page. Check the values and the scale on the unit, then compare the restart band with the manual's 1 °C.
+- [ ] **High-discharge trip point** is still unknown. E07 (1122) read 66.0 °C and sits in the expansion valve block, so it is probably the valve's target rather than the cut-out; the map has no other candidate. The exhaust temperature during a long heating run will show how close to 66 °C it sits.
 - [ ] **HTTPS for the web page.** ESPHome 2026.12 has the TLS plumbing for its ESP-IDF web server, but the `web_server` component (this page) still declares it needs plain HTTP because its event stream writes to the socket directly, and `captive_portal` does too, so there is no way to switch it on yet. Unlike the recorder, the certificate and key would be compiled in from `secrets.yaml` rather than made on the device. Revisit when `web_server` drops that requirement; until then access is over Tailscale with digest login. If HTTPS is wanted sooner, a Caddy proxy on the PC is the route, and the MCP server would then need a setting to trust its certificate.
 - [ ] **Alerts (ntfy).** About 40 lines of YAML with `http_request`: fault raised, heat pump link lost for more than a few minutes, exhaust temperature within a few degrees of E07, no water flow for far longer than the pump's usual off period. The catch is where ntfy runs: the public ntfy.sh is a cloud service (the project has none so far, though control would stay local), and a self-hosted ntfy needs an always-on box. Decide that first.
 - [ ] **Always-on box?** The same decision settles three things: alerts (self-hosted ntfy), history (a logger polling the page, or the MCP server's `get_status` on a schedule) and any energy logging. Without one, alerts mean ntfy.sh and history stays in the browser tab.

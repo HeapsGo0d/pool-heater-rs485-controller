@@ -67,7 +67,7 @@ ENTITIES = {
     "Water flow": "binary_sensor", "Defrosting": "binary_sensor",
     "Water in": "sensor", "Water out": "sensor", "Water temperature rise": "sensor",
     "Ambient": "sensor", "Suction temperature": "sensor", "Coil temperature": "sensor",
-    "Exhaust temperature": "sensor", "Exhaust cut-out (E07)": "sensor", "Restart band (R04)": "sensor",
+    "Exhaust temperature": "sensor", "Exhaust target (E07)": "sensor", "Restart band (R04)": "sensor",
     "Compressor run time today": "sensor", "Compressor starts today": "sensor",
     "Fault active": "binary_sensor", "Active faults": "text_sensor", "Last fault": "text_sensor",
     "Fault flags 2074 (sensors)": "sensor", "Fault flags 2075 (protection)": "sensor",
@@ -242,7 +242,7 @@ def _status(snap: dict) -> dict[str, Any]:
             "suction": _num(snap, "Suction temperature"),
             "coil": _num(snap, "Coil temperature"),
             "exhaust": _num(snap, "Exhaust temperature"),
-            "exhaust_cutout_e07": _num(snap, "Exhaust cut-out (E07)"),
+            "exhaust_target_e07": _num(snap, "Exhaust target (E07)"),
         },
         "restart_band_c": _num(snap, "Restart band (R04)"),
         "today": {
@@ -300,8 +300,8 @@ def _tool(**kw):
 def get_status() -> dict[str, Any]:
     """Current state of the pool heat pump: state line, power, mode, heating
     setpoint, compressor/fan/pump outputs, water flow, defrosting, temperatures
-    (water in/out, rise, ambient, suction, coil, exhaust, and the exhaust
-    cut-out setting E07), the restart band R04, today's compressor
+    (water in/out, rise, ambient, suction, coil, exhaust, and the expansion
+    valve's exhaust target E07), the restart band R04, today's compressor
     run hours and starts, and controller details. Temperatures are degrees
     Celsius. If heat_pump_link is false the heat pump is not answering and the
     other values are the last ones seen."""
