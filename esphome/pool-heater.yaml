@@ -4,6 +4,10 @@
 #
 # Version 1.0: live status, power on/off, heating setpoint, fault flags,
 #              built-in web page. No Home Assistant needed.
+# Version 1.1: "No reply" detection that also works after start-up, named
+#              fault bits, defrost shown separately from faults, a short
+#              event history that survives restarts, compressor run time and
+#              starts for the day, controller health figures.
 #
 # Wiring, CN13 on the heat pump main board -> Waveshare board:
 #     V   (12V)  -> power terminal +
@@ -23,6 +27,18 @@ substitutions:
 esphome:
   name: ${device_name}
   friendly_name: ${friendly_name}
+  project:
+    name: heapsgo0d.pool_heater
+    version: "1.1"
+  on_boot:
+    # Lowest priority: runs once everything, including the saved globals, is set up.
+    priority: -100
+    then:
+      - lambda: |-
+          // Show what was saved before the last restart.
+          if (!id(g_events).empty()) id(ts_events).publish_state(id(g_events));
+          if (!id(g_last_fault).empty()) id(ts_last_fault).publish_state(id(g_last_fault));
+          id(s_starts_today).publish_state(id(g_starts_today));
 
 esp32:
   board: esp32-s3-devkitc-1
@@ -40,6 +56,11 @@ logger:
 ota:
   - platform: esphome
     password: !secret ota_password
+    on_begin:
+      - script.execute:
+          id: add_event
+          msg: "Firmware update started"
+          age_s: 0
 
 wifi:
   ssid: !secret wifi_ssid
@@ -48,8 +69,22 @@ wifi:
   ap:
     ssid: "Pool Heater Setup"
     password: !secret fallback_ap_password
+  on_disconnect:
+    - lambda: |-
+        id(g_wifi_dropped) = true;
+        id(add_event)->execute("Wifi dropped", 0);
+  on_connect:
+    - lambda: |-
+        // Not noted at start-up, only after a drop, so the list is not filled by every restart.
+        if (!id(g_wifi_dropped)) return;
+        id(g_wifi_dropped) = false;
+        id(add_event)->execute("Wifi back", 0);
 
 captive_portal:
+
+# Reset reason, free memory and loop timing for the Controller section.
+debug:
+  update_interval: 60s
 
 web_server:
   port: 80
@@ -69,9 +104,15 @@ web_server:
     - id: grp_temps
       name: "Temperatures"
       sorting_weight: 30
+    - id: grp_stats
+      name: "Today"
+      sorting_weight: 35
     - id: grp_faults
       name: "Faults"
       sorting_weight: 40
+    - id: grp_events
+      name: "Events"
+      sorting_weight: 45
     - id: grp_device
       name: "Controller"
       sorting_weight: 50
@@ -80,11 +121,109 @@ time:
   - platform: sntp
     id: clock_sntp
     timezone: Australia/Adelaide
+    on_time_sync:
+      then:
+        - lambda: |-
+            auto t = id(clock_sntp).now();
+            if (!t.is_valid()) return;
+            // The start-up event is written once the clock is known, stamped
+            // with the real start time (now minus the time since start-up).
+            if (!id(g_boot_logged)) {
+              id(g_boot_logged) = true;
+              std::string why = id(ts_reset_reason).has_state() ? id(ts_reset_reason).state
+                                                                : std::string("unknown reason");
+              id(add_event)->execute("Controller started: " + why, (int) (millis() / 1000));
+            }
+            // The "today" figures are saved across restarts; drop them if the
+            // saved day is not today.
+            if (id(g_stats_day) != (int) t.day_of_year) {
+              if (id(g_stats_day) >= 0) {
+                id(g_starts_today) = 0;
+                id(s_starts_today).publish_state(0);
+                id(s_run_today).reset();
+              }
+              id(g_stats_day) = t.day_of_year;
+            }
+    on_time:
+      # Midnight: start the day's figures again.
+      - seconds: 5
+        minutes: 0
+        hours: 0
+        then:
+          - lambda: |-
+              id(g_starts_today) = 0;
+              id(g_stats_day) = id(clock_sntp).now().day_of_year;
+              id(s_starts_today).publish_state(0);
+          - sensor.duty_time.reset: s_run_today
+
+# -------------------------------- Saved values ------------------------------
+# restore_value keeps these across restarts. ESPHome writes changed values to
+# flash at most once a minute, and these change a few times a day at most.
+globals:
+  - id: g_events               # the "Recent events" text, newest first
+    type: std::string
+    restore_value: true
+    max_restore_data_length: 250
+    initial_value: '""'
+  - id: g_last_fault           # the "Last fault" text
+    type: std::string
+    restore_value: true
+    max_restore_data_length: 120
+    initial_value: '""'
+  - id: g_starts_today         # compressor starts since midnight
+    type: int
+    restore_value: true
+    initial_value: '0'
+  - id: g_stats_day            # day of the year the "today" figures belong to, -1 = none yet
+    type: int
+    restore_value: true
+    initial_value: '-1'
+  - id: g_hp_online            # false once the heat pump stops answering (modbus on_offline)
+    type: bool
+    initial_value: 'true'
+  - id: g_boot_logged
+    type: bool
+    initial_value: 'false'
+  - id: g_wifi_dropped
+    type: bool
+    initial_value: 'false'
+  - id: g_power_seen           # the first Power reading after start-up is not a change
+    type: bool
+    initial_value: 'false'
+
+# --------------------------------- Events ----------------------------------
+# A one-line history, newest first, kept to about 250 characters (six or so
+# entries) so it fits in the saved value above. age_s is how many seconds ago
+# the event happened; 0 means now.
+script:
+  - id: add_event
+    mode: queued
+    parameters:
+      msg: string
+      age_s: int
+    then:
+      - lambda: |-
+          auto t = id(clock_sntp).now();
+          char when[20] = "--:--";
+          if (t.is_valid()) {
+            auto at = ESPTime::from_epoch_local(t.timestamp - age_s);
+            at.strftime(when, sizeof(when), "%d %b %H:%M");
+          }
+          std::string line = std::string(when) + " " + msg;
+          ESP_LOGI("events", "%s", line.c_str());
+          std::string &ev = id(g_events);
+          ev = ev.empty() ? line : line + " | " + ev;
+          while (ev.size() > 250) {
+            size_t p = ev.rfind(" | ");
+            if (p == std::string::npos) { ev.resize(250); break; }
+            ev.erase(p);
+          }
+          id(ts_events).publish_state(ev);
 
 # ----------------------------- RS485 / Modbus ------------------------------
-# TX 17 / RX 18 are from Waveshare's demo header for this board.
-# GPIO21 as the transmit-enable pin is NOT yet verified for this board:
-# check it at first power-up (see notes sent with this file).
+# TX 17 / RX 18 are from Waveshare's demo header for this board. GPIO21 is the
+# transmit-enable pin. All three were confirmed working at the install on
+# 8 December 2026.
 uart:
   - id: uart_rs485
     tx_pin: GPIO17
@@ -107,6 +246,16 @@ modbus_controller:
     address: 1
     update_interval: 5s
     setup_priority: -10
+    # After max_cmd_retries + 1 unanswered polls the heat pump is marked
+    # offline. The values on the page then stop changing, so "Heat pump link"
+    # and the State line say so instead of showing old readings as current.
+    max_cmd_retries: 2
+    on_offline:
+      then:
+        - lambda: id(g_hp_online) = false;
+    on_online:
+      then:
+        - lambda: id(g_hp_online) = true;
 
 # -------------------------------- Controls ---------------------------------
 switch:
@@ -123,6 +272,15 @@ switch:
     web_server:
       sorting_group_id: grp_control
       sorting_weight: 1
+    # Noted whichever side changed it, the page or the panel.
+    on_turn_on:
+      - lambda: |-
+          if (!id(g_power_seen)) { id(g_power_seen) = true; return; }
+          id(add_event)->execute("Power on", 0);
+    on_turn_off:
+      - lambda: |-
+          if (!id(g_power_seen)) { id(g_power_seen) = true; return; }
+          id(add_event)->execute("Power off", 0);
 
 number:
   # Register 1136 (R02). Limits match the heat pump's own (registers 1142/1143).
@@ -142,6 +300,15 @@ number:
     web_server:
       sorting_group_id: grp_control
       sorting_weight: 2
+    on_value:
+      - lambda: |-
+          static float prev = NAN;
+          if (!isnan(prev) && fabsf(x - prev) > 0.01f) {
+            char buf[48];
+            snprintf(buf, sizeof(buf), "Setpoint %.1f -> %.1f", prev, x);
+            id(add_event)->execute(buf, 0);
+          }
+          prev = x;
 
 button:
   - platform: restart
@@ -152,6 +319,23 @@ button:
 
 # --------------------------------- Status ----------------------------------
 binary_sensor:
+  # True while the heat pump is answering. False before the first reply and
+  # after the modbus controller has given up on it (see max_cmd_retries).
+  - platform: template
+    id: bs_link
+    name: "Heat pump link"
+    device_class: connectivity
+    lambda: |-
+      return id(g_hp_online) && id(s_fault_2077).has_state();
+    on_state:
+      - lambda: |-
+          static bool first = true;
+          if (first) { first = false; if (!x) return; }
+          id(add_event)->execute(x ? "Heat pump link up" : "Heat pump link lost", 0);
+    web_server:
+      sorting_group_id: grp_status
+      sorting_weight: 2
+
   # Register 2019: the outputs the board is actually driving. Reacts at once,
   # so this is the source of truth for "is it running".
   - platform: modbus_controller
@@ -164,7 +348,15 @@ binary_sensor:
     bitmask: 0x01
     web_server:
       sorting_group_id: grp_status
-      sorting_weight: 2
+      sorting_weight: 3
+    on_state:
+      - lambda: |-
+          // Count starts. The first reading after start-up is the state found, not a start.
+          static bool first = true;
+          if (first) { first = false; return; }
+          if (!x) return;
+          id(g_starts_today) += 1;
+          id(s_starts_today).publish_state(id(g_starts_today));
   - platform: modbus_controller
     modbus_controller_id: heatpump
     id: bs_fan
@@ -175,7 +367,7 @@ binary_sensor:
     bitmask: 0x02
     web_server:
       sorting_group_id: grp_status
-      sorting_weight: 3
+      sorting_weight: 4
   - platform: modbus_controller
     modbus_controller_id: heatpump
     id: bs_pump_output
@@ -186,7 +378,7 @@ binary_sensor:
     bitmask: 0x08
     web_server:
       sorting_group_id: grp_status
-      sorting_weight: 4
+      sorting_weight: 5
 
   # Register 2034 bit 2: water flow switch. Observed on this unit on
   # 4 December 2026: bit clear with the pool pump running, bit set about
@@ -203,28 +395,39 @@ binary_sensor:
       - invert:
     web_server:
       sorting_group_id: grp_status
-      sorting_weight: 5
+      sorting_weight: 6
+    on_state:
+      - lambda: |-
+          static bool first = true;
+          if (first) { first = false; return; }
+          id(add_event)->execute(x ? "Water flow back" : "No water flow", 0);
 
+  # Register 2074 bit 15 is "defrosting" in the register map (map only, not
+  # yet seen on this unit). It is shown here and left out of "Fault active".
+  - platform: template
+    id: bs_defrost
+    name: "Defrosting"
+    icon: "mdi:snowflake-melt"
+    lambda: |-
+      if (isnan(id(s_fault_2074).state)) return {};
+      return (((int) id(s_fault_2074).state) & 0x8000) != 0;
+    on_state:
+      - lambda: |-
+          static bool first = true;
+          if (first) { first = false; return; }
+          id(add_event)->execute(x ? "Defrost started" : "Defrost ended", 0);
+    web_server:
+      sorting_group_id: grp_status
+      sorting_weight: 7
+
+  # Any fault bit set in 2074 to 2077, except the defrost bit.
   - platform: template
     id: bs_fault
     name: "Fault active"
     device_class: problem
     lambda: |-
-      if (isnan(id(s_fault_2074).state) || isnan(id(s_fault_2075).state) ||
-          isnan(id(s_fault_2076).state) || isnan(id(s_fault_2077).state)) return {};
-      return (id(s_fault_2074).state + id(s_fault_2075).state +
-              id(s_fault_2076).state + id(s_fault_2077).state) > 0;
-    on_press:
-      - lambda: |-
-          auto t = id(clock_sntp).now();
-          char when[24] = "time not set";
-          if (t.is_valid()) t.strftime(when, sizeof(when), "%d %b %Y %H:%M");
-          char buf[96];
-          snprintf(buf, sizeof(buf), "%s  flags %d / %d / %d / %d", when,
-                   (int) id(s_fault_2074).state, (int) id(s_fault_2075).state,
-                   (int) id(s_fault_2076).state, (int) id(s_fault_2077).state);
-          id(ts_last_fault).publish_state(buf);
-          ESP_LOGW("heatpump", "Fault raised: %s", buf);
+      if (!id(ts_active_faults).has_state()) return {};
+      return id(ts_active_faults).state != "None";
     web_server:
       sorting_group_id: grp_faults
       sorting_weight: 1
@@ -236,13 +439,14 @@ text_sensor:
     icon: "mdi:heat-pump"
     update_interval: 5s
     lambda: |-
-      if (!id(bs_compressor).has_state()) return {"No reply from heat pump"};
+      if (!id(bs_link).state) return {"No reply from heat pump"};
       // No water flow while switched on is the normal daily case when the pool
       // pump timer stops (the unit raises E03 and restarts by itself when flow
       // returns), so it is named here before the general "Fault" check.
       if (id(sw_power).state && id(bs_flow).has_state() && !id(bs_flow).state)
         return {"On, no water flow"};
       if (id(bs_fault).state) return {"Fault"};
+      if (id(bs_defrost).state) return {"Defrosting"};
       if (id(bs_compressor).state) return {"Heating"};
       if (id(bs_fan).state) return {"Starting"};
       if (id(bs_pump_output).state) return {"Pump running on"};
@@ -252,7 +456,7 @@ text_sensor:
       sorting_group_id: grp_status
       sorting_weight: 1
 
-  # Register 1012, shown read-only in version 1.0.
+  # Register 1012, shown read-only.
   - platform: template
     id: ts_mode
     name: "Mode"
@@ -266,15 +470,106 @@ text_sensor:
       return {"Unknown"};
     web_server:
       sorting_group_id: grp_status
-      sorting_weight: 6
+      sorting_weight: 8
 
+  # The set fault bits by name. Names are from the register map
+  # ("PC1002 with Centralized" sheet) and have not been confirmed on this
+  # unit; a bit the map does not name is shown as "<register> bit <n>".
+  # Recomputed after each poll of the fault registers (see s_fault_2077).
   - platform: template
-    id: ts_last_fault
-    name: "Last fault"
+    id: ts_active_faults
+    name: "Active faults"
     icon: "mdi:alert-circle-outline"
+    update_interval: never
+    lambda: |-
+      if (isnan(id(s_fault_2074).state) || isnan(id(s_fault_2075).state) ||
+          isnan(id(s_fault_2076).state) || isnan(id(s_fault_2077).state)) return {};
+      static const char *const N74[16] = {
+        "P01 inlet water sensor", "P02 outlet water sensor", "P04 ambient sensor",
+        "P05 coil sensor", "P07 suction sensor", "P081 discharge sensor",
+        "E051 compressor over-current", "E01 high pressure", "E02 low pressure",
+        "E03 water flow failure", "E19 primary winter antifreeze",
+        "E29 secondary winter antifreeze", "E07 antifreeze", "high discharge temperature",
+        "E06 inlet/outlet difference too big", nullptr /* bit 15: defrosting, not a fault */};
+      static const char *const N75[16] = {
+        "compressor overload lockout", "high pressure lockout", "low pressure lockout",
+        "water flow lockout", "antifreeze lockout", "high discharge temperature lockout",
+        "F01 driver", "F02 driver", "F03 driver", "F04 driver", "F17 driver", "F18 driver",
+        "F20 driver", "F07 driver", "F08 driver", "input under-voltage"};
+      static const char *const N76[16] = {
+        "input over-voltage", "sampling voltage", "F12 driver", "F19 driver", "F28 driver",
+        "F27 driver", "F15 driver", "F16 driver", "F24 driver", "F22 driver",
+        "input over-current", "F25 driver", "IPM protection", "DC fan driver board",
+        "pressure sensor PP", "F26 driver"};
+      static const char *const N77[16] = {
+        "antifreeze", "antifreeze in heating mode", "EC fan feedback", "fan motor 1",
+        "fan motor 2", "DC fan communication"};
+      struct Reg { int number; uint16_t value; const char *const *names; uint16_t ignore; };
+      const Reg regs[4] = {
+        {2074, (uint16_t) id(s_fault_2074).state, N74, 0x8000},
+        {2075, (uint16_t) id(s_fault_2075).state, N75, 0},
+        {2076, (uint16_t) id(s_fault_2076).state, N76, 0},
+        {2077, (uint16_t) id(s_fault_2077).state, N77, 0}};
+      std::string out;
+      for (const Reg &r : regs) {
+        for (int b = 0; b < 16; b++) {
+          if (!(r.value & (1u << b)) || (r.ignore & (1u << b))) continue;
+          if (!out.empty()) out += ", ";
+          if (r.names[b] != nullptr) {
+            out += r.names[b];
+          } else {
+            char tmp[20];
+            snprintf(tmp, sizeof(tmp), "%d bit %d", r.number, b);
+            out += tmp;
+          }
+        }
+      }
+      if (out.empty()) return {"None"};
+      return out;
+    on_value:
+      - lambda: |-
+          // Record a new fault (also one found at start-up) and note when it clears.
+          static std::string prev;
+          if (x == prev) return;
+          if (x != "None") {
+            auto t = id(clock_sntp).now();
+            char when[24] = "time not set";
+            if (t.is_valid()) t.strftime(when, sizeof(when), "%d %b %Y %H:%M");
+            char buf[200];
+            snprintf(buf, sizeof(buf), "%s  %s (flags %d / %d / %d / %d)", when, x.c_str(),
+                     (int) id(s_fault_2074).state, (int) id(s_fault_2075).state,
+                     (int) id(s_fault_2076).state, (int) id(s_fault_2077).state);
+            std::string s(buf);
+            if (s.size() > 120) s.resize(120);
+            id(g_last_fault) = s;
+            id(ts_last_fault).publish_state(s);
+            ESP_LOGW("heatpump", "Fault raised: %s", buf);
+            id(add_event)->execute("Fault: " + x, 0);
+          } else if (!prev.empty()) {
+            id(add_event)->execute("Fault cleared", 0);
+          }
+          prev = x;
     web_server:
       sorting_group_id: grp_faults
       sorting_weight: 2
+
+  # Kept across controller restarts.
+  - platform: template
+    id: ts_last_fault
+    name: "Last fault"
+    icon: "mdi:history"
+    web_server:
+      sorting_group_id: grp_faults
+      sorting_weight: 3
+
+  # Newest first. Kept across controller restarts.
+  - platform: template
+    id: ts_events
+    name: "Recent events"
+    icon: "mdi:format-list-bulleted"
+    web_server:
+      sorting_group_id: grp_events
+      sorting_weight: 1
 
   - platform: wifi_info
     ip_address:
@@ -282,6 +577,16 @@ text_sensor:
       entity_category: diagnostic
       web_server:
         sorting_group_id: grp_device
+        sorting_weight: 1
+
+  - platform: debug
+    reset_reason:
+      id: ts_reset_reason
+      name: "Reset reason"
+      entity_category: diagnostic
+      web_server:
+        sorting_group_id: grp_device
+        sorting_weight: 4
 
 # ------------------------------ Temperatures -------------------------------
 sensor:
@@ -399,9 +704,40 @@ sensor:
     address: 1012
     value_type: U_WORD
 
+  # ---------------------------------- Today ---------------------------------
+  # Compressor run time since midnight, in hours. Not saved across a
+  # controller restart (saving it would write flash every minute while
+  # heating); after a restart it counts from the restart.
+  - platform: duty_time
+    id: s_run_today
+    name: "Compressor run time today"
+    icon: "mdi:timer-outline"
+    sensor: bs_compressor
+    update_interval: 60s
+    unit_of_measurement: "h"
+    accuracy_decimals: 2
+    filters:
+      - multiply: 0.000277778
+    web_server:
+      sorting_group_id: grp_stats
+      sorting_weight: 1
+
+  # Compressor starts since midnight. Saved across restarts (changes a few
+  # times a day).
+  - platform: template
+    id: s_starts_today
+    name: "Compressor starts today"
+    icon: "mdi:counter"
+    accuracy_decimals: 0
+    update_interval: 60s
+    lambda: return id(g_starts_today);
+    web_server:
+      sorting_group_id: grp_stats
+      sorting_weight: 2
+
   # ------------------------------- Fault flags -----------------------------
-  # Raw bit-flag values. 0 means no fault. Bit meanings are in the register
-  # map; they have not been observed on this unit yet, so they are shown raw.
+  # Raw bit-flag values. 0 means no fault. The set bits are named in
+  # "Active faults" above.
   - platform: modbus_controller
     modbus_controller_id: heatpump
     id: s_fault_2074
@@ -413,7 +749,7 @@ sensor:
     entity_category: diagnostic
     web_server:
       sorting_group_id: grp_faults
-      sorting_weight: 3
+      sorting_weight: 4
   - platform: modbus_controller
     modbus_controller_id: heatpump
     id: s_fault_2075
@@ -425,7 +761,7 @@ sensor:
     entity_category: diagnostic
     web_server:
       sorting_group_id: grp_faults
-      sorting_weight: 4
+      sorting_weight: 5
   - platform: modbus_controller
     modbus_controller_id: heatpump
     id: s_fault_2076
@@ -437,7 +773,7 @@ sensor:
     entity_category: diagnostic
     web_server:
       sorting_group_id: grp_faults
-      sorting_weight: 5
+      sorting_weight: 6
   - platform: modbus_controller
     modbus_controller_id: heatpump
     id: s_fault_2077
@@ -449,7 +785,11 @@ sensor:
     entity_category: diagnostic
     web_server:
       sorting_group_id: grp_faults
-      sorting_weight: 6
+      sorting_weight: 7
+    # 2074 to 2077 are one register block, delivered in order, so this is the
+    # moment all four are fresh.
+    on_value:
+      - component.update: ts_active_faults
 
   # ------------------------------- Controller ------------------------------
   - platform: wifi_signal
@@ -458,8 +798,29 @@ sensor:
     entity_category: diagnostic
     web_server:
       sorting_group_id: grp_device
+      sorting_weight: 2
   - platform: uptime
     name: "Uptime"
     entity_category: diagnostic
     web_server:
       sorting_group_id: grp_device
+      sorting_weight: 3
+  - platform: debug
+    free:
+      name: "Memory free"
+      entity_category: diagnostic
+      web_server:
+        sorting_group_id: grp_device
+        sorting_weight: 5
+    min_free:
+      name: "Memory free, lowest"
+      entity_category: diagnostic
+      web_server:
+        sorting_group_id: grp_device
+        sorting_weight: 6
+    loop_time:
+      name: "Loop time, longest"
+      entity_category: diagnostic
+      web_server:
+        sorting_group_id: grp_device
+        sorting_weight: 7

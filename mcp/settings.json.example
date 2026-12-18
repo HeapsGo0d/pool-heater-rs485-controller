@@ -1,0 +1,6 @@
+{
+  "host": "pool-heater.local",
+  "username": "THE_WEB_PAGE_USERNAME",
+  "password": "THE_WEB_PAGE_PASSWORD",
+  "timeout_s": 5
+}

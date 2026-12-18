@@ -10,3 +10,6 @@ secrets.yaml
 # Python
 __pycache__/
 *.pyc
+
+# MCP server settings - never commit
+mcp/settings.json
