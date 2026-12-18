@@ -541,10 +541,20 @@ text_sensor:
       return out;
     on_value:
       - lambda: |-
-          // Record a new fault (also one found at start-up) and note when it clears.
-          static std::string prev;
-          if (x == prev) return;
-          if (x != "None") {
+          // Record a fault when a bit newly appears (including one found at
+          // start-up) and note when all are gone. A bit clearing while others
+          // stay, such as the lockout bit dropping at power-off, changes the
+          // text but is not a new fault, so it leaves Last fault alone.
+          auto bits = [](float v) -> uint64_t { return (uint64_t) (uint16_t) v; };
+          uint64_t mask = (bits(id(s_fault_2074).state) & 0x7FFF) | (bits(id(s_fault_2075).state) << 16) |
+                          (bits(id(s_fault_2076).state) << 32) | (bits(id(s_fault_2077).state) << 48);
+          static uint64_t prev = 0;
+          static bool seen = false;
+          uint64_t fresh = mask & ~prev;
+          bool all_clear = seen && prev != 0 && mask == 0;
+          prev = mask;
+          seen = true;
+          if (fresh != 0) {
             auto t = id(clock_sntp).now();
             char when[24] = "time not set";
             if (t.is_valid()) t.strftime(when, sizeof(when), "%d %b %Y %H:%M");
@@ -558,10 +568,9 @@ text_sensor:
             id(ts_last_fault).publish_state(s);
             ESP_LOGW("heatpump", "Fault raised: %s", buf);
             id(add_event)->execute("Fault: " + x, 0);
-          } else if (!prev.empty()) {
+          } else if (all_clear) {
             id(add_event)->execute("Fault cleared", 0);
           }
-          prev = x;
     web_server:
       sorting_group_id: grp_faults
       sorting_weight: 2
