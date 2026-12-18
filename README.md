@@ -94,6 +94,7 @@ The register map comes from the "PC1002 with Centralized" sheet of [`docs/302020
 | 1013 | Current setting temperature | Follows the panel, but with the same lag as 1011. heatpumps4pools reported that writing it didn't work. Not used |
 | 1016 | Inlet water temperature | Confirmed on port 3 (read 0.0 on the panel bus). The controller uses 2046 instead |
 | 1135 / 1136 / 1137 | R01 cooling / R02 heating / R03 auto setpoint | 1136 write confirmed (setpoint test, panel followed) |
+| 1122 / 1138 | E07 exhaust temperature cut-out (map range 40 to 120 °C) / R04 restart band (map 0.0 to 10.0 °C) | Read-only on the page from version 1.1, polled once a minute. Never read before; the scale is assumed to be tenths of a degree like the other temperatures |
 | 1140 to 1143 | Setpoint limits: cooling low/high, heating low/high | Heating limits read 15.0 / 38.0 °C. Used by `evoheat_write.py` |
 | 1148 | H37 central control address | Read 0 on port 3 and 1 on the panel bus. Treated as unreliable |
 | 2011 / 2012 | Status on/off / running mode | 2011 trails by about a minute. 2012 read 0 only on the first read after power-up and 1 thereafter, even fully off; it looks like "mode of the last run". Neither is used for "is it running" |
@@ -115,8 +116,6 @@ All map only. Listed because they answer questions that came up; none is used by
 | 1081 to 1084 (P01 to P04) | Water pump mode (normal/special/interval), interval, run time, pump run before compressor | |
 | 1101 to 1112 (D01 to D10) | Defrost settings | |
 | 1116 to 1126 (E01 to E12) | Expansion valve settings | |
-| 1122 (E07) | Setting temperature of exhaust temperature | 40 to 120 °C |
-| 1138 (R04) | Return difference for starting the unit | 0.0 to 10.0 °C |
 | 1139 (R05) | Shutdown temperature difference at constant temperature | 0.0 to 10.0 °C |
 | 1144 (H34) | Ambient temperature for stopping the heat pump | −30 to 15 °C |
 | 1145 (H03) | Temperature unit | 0 °C, 1 °F |
@@ -173,7 +172,7 @@ Dates are December 2026. All captures used the USB adapter and `evoheat_scan.py`
 
 ## The web page
 
-Sections: **Control** (power switch; heating setpoint 15 to 38 °C in 0.5 steps), **Status** (plain-language state, heat pump link, compressor, fan, pump output, water flow, defrosting, mode), **Temperatures** (water in, water out, the rise between them, ambient, suction, coil, exhaust), **Today** (compressor run time and starts since midnight), **Faults** (fault active, active faults by name, last fault with date and time, the four raw flag registers), **Events** (recent events, newest first) and **Controller** (IP address, wifi signal, uptime, reset reason, free memory, longest loop time, restart). The page also has a live debug log and a browser OTA upload, both behind the same login.
+Sections: **Control** (power switch; heating setpoint 15 to 38 °C in 0.5 steps), **Status** (plain-language state, heat pump link, compressor, fan, pump output, water flow, defrosting, mode), **Temperatures** (water in, water out, the rise between them, ambient, suction, coil, exhaust, and two settings read from the heat pump: the exhaust cut-out E07 and the restart band R04), **Today** (compressor run time and starts since midnight), **Faults** (fault active, active faults by name, last fault with date and time, the four raw flag registers), **Events** (recent events, newest first) and **Controller** (IP address, wifi signal, uptime, seconds since the heat pump last replied, reset reason, free memory, longest loop time, restart). The page also has a live debug log and a browser OTA upload, both behind the same login.
 
 **Heat pump link** is on while the heat pump answers the 5-second polls. After three unanswered polls in a row (`max_cmd_retries: 2`) it goes off, State reads "No reply from heat pump", and the other values stop changing: they are the last ones seen, not current readings. It comes back on with the first reply. Both changes are noted in Recent events.
 
@@ -269,7 +268,7 @@ python evoheat_write.py --port COM8 power on
 
 | Tool | What it does |
 |---|---|
-| `get_status` | State line, link, power, mode, setpoint, outputs, water flow, defrosting, all temperatures, today's run time and starts, controller details |
+| `get_status` | State line, link, power, mode, setpoint, outputs, water flow, defrosting, all temperatures, the E07 and R04 settings, today's run time and starts, controller details |
 | `get_faults` | Fault active, active faults by name, last fault, the raw flag registers, recent events |
 | `set_power(on)` | Power on or off. Refused while the heat pump isn't answering; read back after the controller's next poll (about seven seconds) |
 | `set_heating_setpoint(celsius)` | 15 to 38 °C in 0.5 steps, enforced on the PC side as well as on the controller. Refused while the heat pump isn't answering; read back after the next poll |
@@ -329,6 +328,8 @@ Version 1.1 compiles but has not been flashed. These are the things it adds that
 - **Today** resetting at midnight, and at the first clock sync when the controller starts on a new day.
 - Power and setpoint changes made at the panel appearing as events (with the usual lag of up to two minutes).
 - Memory: "Memory free, lowest" on the Controller section should settle and stay put over a day. The additions are small, but watch it.
+- **Exhaust cut-out (E07)** and **Restart band (R04)**: first ever reads of 1122 and 1138. Expect something like 100 °C and 1.0 °C (the manual says the unit restarts 1 °C below setpoint). A value near 10 for E07 means the register is in whole degrees, not tenths.
+- **Since last reply** sitting under 6 s, and climbing when the link is lost.
 - The MCP server against the real controller: the digest login over the event stream, and the two write tools.
 
 ## TODO
@@ -340,7 +341,7 @@ Version 1.1 compiles but has not been flashed. These are the things it adds that
 - [ ] **Mode control** is read-only. A mode write has never been tested, and cooling isn't used.
 - [ ] **History** beyond Recent events (about six entries) and the browser tab's graphs: a logger polling the web page's API, or the MCP server's `get_status` on a schedule.
 - [ ] **Compressor run time** is lost at a controller restart. If restarts turn out to be common, save it hourly.
-- [ ] **Exhaust temperature cut-out** for this unit is unknown. The map's E07 (register 1122, 40 to 120 °C) is probably it; a read-only peek would give the value. The restart band (R04, 1138) could be read the same way to check the manual's 1 °C.
+- [ ] **Exhaust cut-out and restart band** are now read from 1122 and 1138 and shown on the page. Check the values and the scale on the unit, then compare the restart band with the manual's 1 °C.
 - [ ] **HTTPS for the web page.** ESPHome 2026.12 has the TLS plumbing for its ESP-IDF web server, but the `web_server` component (this page) still declares it needs plain HTTP because its event stream writes to the socket directly, and `captive_portal` does too, so there is no way to switch it on yet. Unlike the recorder, the certificate and key would be compiled in from `secrets.yaml` rather than made on the device. Revisit when `web_server` drops that requirement; until then access is over Tailscale with digest login. If HTTPS is wanted sooner, a Caddy proxy on the PC is the route, and the MCP server would then need a setting to trust its certificate.
 - [x] **MCP server**: built in `mcp/`, runs on the PC from the Claude desktop app (or Claude Code) over stdio. Needs trying against the controller.
 - [x] **Stale comment in `pool-heater.yaml`** about GPIO21: fixed in version 1.1.

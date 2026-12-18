@@ -67,14 +67,14 @@ ENTITIES = {
     "Water flow": "binary_sensor", "Defrosting": "binary_sensor",
     "Water in": "sensor", "Water out": "sensor", "Water temperature rise": "sensor",
     "Ambient": "sensor", "Suction temperature": "sensor", "Coil temperature": "sensor",
-    "Exhaust temperature": "sensor",
+    "Exhaust temperature": "sensor", "Exhaust cut-out (E07)": "sensor", "Restart band (R04)": "sensor",
     "Compressor run time today": "sensor", "Compressor starts today": "sensor",
     "Fault active": "binary_sensor", "Active faults": "text_sensor", "Last fault": "text_sensor",
     "Fault flags 2074 (sensors)": "sensor", "Fault flags 2075 (protection)": "sensor",
     "Fault flags 2076 (driver board)": "sensor", "Fault flags 2077 (antifreeze, fans)": "sensor",
     "Recent events": "text_sensor",
     "IP address": "text_sensor", "Wifi signal": "sensor", "Uptime": "sensor",
-    "Reset reason": "text_sensor", "Memory free": "sensor",
+    "Reset reason": "text_sensor", "Memory free": "sensor", "Since last reply": "sensor",
 }
 
 # --------------------------------------------------------------------------
@@ -242,7 +242,9 @@ def _status(snap: dict) -> dict[str, Any]:
             "suction": _num(snap, "Suction temperature"),
             "coil": _num(snap, "Coil temperature"),
             "exhaust": _num(snap, "Exhaust temperature"),
+            "exhaust_cutout_e07": _num(snap, "Exhaust cut-out (E07)"),
         },
+        "restart_band_c": _num(snap, "Restart band (R04)"),
         "today": {
             "compressor_run_hours": _num(snap, "Compressor run time today"),
             "compressor_starts": _num(snap, "Compressor starts today"),
@@ -251,6 +253,7 @@ def _status(snap: dict) -> dict[str, Any]:
             "ip_address": _text(snap, "IP address"),
             "wifi_signal_dbm": _num(snap, "Wifi signal"),
             "uptime_s": _num(snap, "Uptime"),
+            "since_last_reply_s": _num(snap, "Since last reply"),
             "reset_reason": _text(snap, "Reset reason"),
             "memory_free_bytes": _num(snap, "Memory free"),
         },
@@ -297,7 +300,8 @@ def _tool(**kw):
 def get_status() -> dict[str, Any]:
     """Current state of the pool heat pump: state line, power, mode, heating
     setpoint, compressor/fan/pump outputs, water flow, defrosting, temperatures
-    (water in/out, rise, ambient, suction, coil, exhaust), today's compressor
+    (water in/out, rise, ambient, suction, coil, exhaust, and the exhaust
+    cut-out setting E07), the restart band R04, today's compressor
     run hours and starts, and controller details. Temperatures are degrees
     Celsius. If heat_pump_link is false the heat pump is not answering and the
     other values are the last ones seen."""
