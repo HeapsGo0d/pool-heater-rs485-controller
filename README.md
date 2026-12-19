@@ -6,11 +6,14 @@ An ESP32-S3 running ESPHome sits on the heat pump main board's central-control p
 
 **Status:** version 1.0 has been installed and working since 8 December 2026. Live status, power on/off, heating setpoint, fault flags and firmware updates over wifi all work. Version 1.1 (installed 19 December 2026) adds "no reply" detection that works after start-up, named fault bits, a defrost indicator, a short event history, the day's compressor run time and starts, controller health figures and the MCP server. Its first read confirmed the E03 fault bit; see [Not yet tested on the unit](#not-yet-tested-on-the-unit) for what remains.
 
+Version **1.1.1** in this repository adds verified MCP readbacks and correct handling of failed temperature sensors. It has not been flashed to the unit as part of this change. Install the YAML **and** its companion header before using the updated MCP write tools; reads remain usable with older firmware.
+
 ## Repository layout
 
 | Path | What it is |
 |---|---|
-| `esphome/pool-heater.yaml` | ESPHome configuration for the controller (the version running on the unit) |
+| `esphome/pool-heater.yaml` | ESPHome configuration for the controller; see version status above |
+| `esphome/pool_heater_helpers.h` | Temperature validity and atomic control-readback helpers; keep beside the YAML |
 | `esphome/secrets.yaml.example` | Template for the credentials file. Copy to `secrets.yaml` and fill in |
 | `tools/evoheat_scan.py` | Read-only Modbus probe: passive listen, address scan, register dump |
 | `tools/evoheat_peek.py` | Read-only: read any register(s). Needs `evoheat_scan.py` beside it |
@@ -209,7 +212,7 @@ These steps are for Windows with Python already installed. They were used for th
    ```
    If `esphome` on its own isn't recognised, it isn't on your PATH; use `python -m esphome` everywhere.
 2. Make a short folder with no spaces, for example `C:\esphome` (ESP32 builds on Windows can fail on long paths).
-3. Copy `esphome/pool-heater.yaml` into it.
+3. Copy `esphome/pool-heater.yaml` and `esphome/pool_heater_helpers.h` into it. Keep both files together for every compile and update.
 4. Copy `esphome/secrets.yaml.example` into it as `secrets.yaml` and fill in:
    - `wifi_ssid`, `wifi_password`: your network. The board only uses **2.4 GHz** wifi.
    - `fallback_ap_password`: for the "Pool Heater Setup" hotspot the board creates if it can't join your wifi. 8+ characters.
@@ -270,12 +273,20 @@ python evoheat_write.py --port COM8 power on
 |---|---|
 | `get_status` | State line, link, power, mode, setpoint, outputs, water flow, defrosting, all temperatures, the E07 (exhaust target) and R04 (restart band) settings, today's run time and starts, controller details |
 | `get_faults` | Fault active, active faults by name, last fault, the raw flag registers, recent events |
-| `set_power(on)` | Power on or off. Refused while the heat pump isn't answering; read back after the controller's next poll (about seven seconds) |
-| `set_heating_setpoint(celsius)` | 15 to 38 °C in 0.5 steps, enforced on the PC side as well as on the controller. Refused while the heat pump isn't answering; read back after the next poll |
+| `set_power(on)` | Power on or off. Requires a fresh register read; skips an unchanged setting and confirms a change only from a new read after the command |
+| `set_heating_setpoint(celsius)` | 15 to 38 °C in 0.5 steps. Uses the same fresh-read checks and avoids writing an already-satisfied setpoint |
 
 It reads by opening the page's event stream (`/events`), which begins with the current value of every entity, so one request gives the whole picture. Writes go to the page's REST API. Nothing else is writable: there is no Modbus code in it and it cannot touch a register the page can't.
 
-A write is only reported as confirmed when, after the controller's next 5-second poll, the heat pump itself reports the requested value and the link is still up. ESPHome shows the requested value on the page as soon as the write is queued, so an earlier read-back would only echo the request.
+The writable Power and Heating setpoint entities show requested values immediately, so they are **not** used to verify a command. Version 1.1.1 also reads registers 1011 and 1136 through read-only sensors sharing the existing polling ranges. Each successful read publishes an atomic diagnostic record (`Power readback` or `Heating setpoint readback`) containing the value, a sequence number and a controller boot ID. Queued writes, failed reads and Modbus exceptions do not advance these records.
+
+Before acting, the server waits for a new successful read of the target register. If it already matches, the tool returns `confirmed: true, write_sent: false` without writing. Otherwise it makes one POST, captures a read sequence after that POST, and waits for a later matching read from the same boot while the link is up. Each verification phase allows up to 15 seconds. A timeout, restart, lost link or uncertain delivery returns `confirmed: false` with a reason; the command is never retried automatically. `write_sent` means a POST was attempted, not that the heater accepted it. MCP control calls are serialized.
+
+Older firmware lacks these readback records: the updated server can still read status, but refuses control until matching firmware is installed. There is no fallback to optimistic confirmation.
+
+The event-stream reader handles both named initial events and subsequent ID-only updates. Connection/authentication has its own timeout; the four-second collection budget starts after connecting, with each receive bounded by the remaining budget.
+
+A failed temperature sensor (raw `0xFFFF`) now appears unavailable rather than −0.1 °C. Water temperature rise is also unavailable if either water sensor is invalid, and MCP reports these values as JSON `null`.
 
 Setting up, on the PC:
 
@@ -296,6 +307,25 @@ Setting up, on the PC:
    For Claude Code instead: `claude mcp add pool-heater -- python C:\path\to\mcp\pool_heater_mcp.py`.
 
 It has been tested against a stand-in for the controller (digest login, event stream, both forms of entity URL that ESPHome has used) and over the MCP protocol with the SDK's own client, but not yet against the real controller.
+
+## Regression tests
+
+Install `mcp/requirements.txt`, then run from the repository root:
+
+```
+python -m unittest discover -s tests -v
+```
+
+This covers stale/failed readbacks, fresh confirmation, controller restarts, unchanged settings, limits, SSE updates and deadlines. The integration test launches the real MCP SDK over stdio and talks only to a loopback fake HTTP controller; it never reads your settings or contacts the heater.
+
+The small C++ helpers can be tested with a C++17 compiler:
+
+```
+c++ -std=c++17 tests/test_firmware_helpers.cpp -o /tmp/pool-heater-tests
+/tmp/pool-heater-tests
+```
+
+On Windows, choose an output path and compiler appropriate to your installation. For firmware validation, copy `esphome/secrets.yaml.example` to `esphome/secrets.yaml` using placeholder credentials, then run `python -m esphome config esphome/pool-heater.yaml` and `python -m esphome compile esphome/pool-heater.yaml` with ESPHome 2026.12.1. Compiling does not flash the device.
 
 ## Reading the numbers
 
@@ -318,7 +348,7 @@ It has been tested against a stand-in for the controller (digest login, event st
 
 ## Not yet tested on the unit
 
-Version 1.1 compiles but has not been flashed. These are the things it adds that only the unit can prove:
+Version 1.1 was installed on 19 December 2026. Version 1.1.1 still needs a hardware check of readback confirmation and failed-sensor display. The following observations distinguish what has been confirmed on the unit from what remains:
 
 Confirmed at the install on 19 December 2026: Heat pump link on with "Since last reply" at 1 s; Active faults reading "E03 water flow failure, water flow lockout" (flags 512 / 8 / 0 / 0) during the daily pump-off, which confirms the E03 bit and the decoder; E07 and R04 reading 66.0 °C and 1.0 °C (tenths scale confirmed); Recent events and Last fault written with real times; memory free 251 KB a minute after start.
 
@@ -370,3 +400,4 @@ Ideas looked at on 18 December 2026 and set aside, with the reason, so they aren
 - The original wifi module's HF-LPT230 FCC manual: <https://fccid.io/2ACSV-HF-LPT230/User-Manual/Users-Manual-3552381>
 - Home Assistant community thread on Aqua Temp controllers: <https://community.home-assistant.io/t/implementation-of-aqua-temp-controller/230400>
 - Another owner's write-up (heatpumps4pools) also used CN13 and noted that writing register 1013 didn't work for them, which matches what was seen here.
+

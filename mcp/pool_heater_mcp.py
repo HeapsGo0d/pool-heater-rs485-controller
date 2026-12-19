@@ -19,11 +19,14 @@ check it starts:  python pool_heater_mcp.py
 from __future__ import annotations
 
 import datetime as dt
+from dataclasses import dataclass
 import json
+import math
 import os
 import re
 import socket
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -51,15 +54,16 @@ except ImportError:
             pass
 
 SETPOINT_MIN, SETPOINT_MAX, SETPOINT_STEP = 15.0, 38.0, 0.5
-# ESPHome's modbus switch and number publish the requested value as soon as the
-# write is queued, before the heat pump has answered. The controller polls the
-# heat pump every 5 s, so a read-back is only meaningful after the next poll.
-POLL_S = 5.0
-SETTLE_S = POLL_S + 2.0   # how long to wait before reading a write back
+# Control readbacks come only from successful Modbus reads, with a boot id and
+# sequence packaged atomically with the value. Writable entities are optimistic.
+CONFIRM_S = 15.0
+READBACK_CHECK_S = 0.5
 SNAPSHOT_S = 4.0          # how long to wait for the controller's state burst
+READBACKS = {"Power readback": (0.0, 1.0), "Heating setpoint readback": (15.0, 38.0)}
+_write_lock = threading.Lock()
 
-# Entity names as they appear in esphome/pool-heater.yaml. The web page's
-# event stream labels every value with its name, so the names are the key.
+# Entity names as they appear in esphome/pool-heater.yaml. Initial events name
+# each entity; subsequent events can refer to the learned entity id alone.
 ENTITIES = {
     "State": "text_sensor", "Heat pump link": "binary_sensor", "Power": "switch",
     "Mode": "text_sensor", "Heating setpoint": "number",
@@ -75,6 +79,7 @@ ENTITIES = {
     "Recent events": "text_sensor",
     "IP address": "text_sensor", "Wifi signal": "sensor", "Uptime": "sensor",
     "Reset reason": "text_sensor", "Memory free": "sensor", "Since last reply": "sensor",
+    "Power readback": "text_sensor", "Heating setpoint readback": "text_sensor",
 }
 
 # --------------------------------------------------------------------------
@@ -107,51 +112,80 @@ class Controller:
         mgr = urllib.request.HTTPPasswordMgrWithDefaultRealm()
         mgr.add_password(None, self.base, settings["username"], settings["password"])
         self.opener = urllib.request.build_opener(urllib.request.HTTPDigestAuthHandler(mgr))
+        self._entity_names: dict[str, str] = {}
 
     # ---- reads ----
-    def snapshot(self) -> dict[str, dict[str, Any]]:
-        """Return {name: {"domain", "value", "state"}} for every entity the page sends.
-
-        The page's /events stream begins with the current state of every entity,
-        so one short connection gives the whole picture in one request.
-        """
+    def snapshot(self, *, deadline: float | None = None) -> dict[str, dict[str, Any]]:
+        """Collect initial states and live updates; deadline optionally bounds the whole call."""
         req = urllib.request.Request(self.base + "/events", headers={"Accept": "text/event-stream"})
-        wanted = set(ENTITIES)
         found: dict[str, dict[str, Any]] = {}
-        deadline = time.monotonic() + SNAPSHOT_S
+        connect_timeout = self.timeout
+        if deadline is not None:
+            connect_timeout = min(connect_timeout, deadline - time.monotonic())
+            if connect_timeout <= 0:
+                raise ToolError("Timed out waiting for controller readings.")
         try:
-            resp = self.opener.open(req, timeout=self.timeout)
+            resp = self.opener.open(req, timeout=connect_timeout)
         except urllib.error.HTTPError as e:
             raise ToolError(_http_error(e, "opening the event stream")) from None
         except (urllib.error.URLError, socket.timeout, OSError) as e:
             raise ToolError(f"Cannot reach the controller at {self.base}: {e}") from None
+        # Authentication/connection time does not consume the normal collection budget.
+        read_deadline = time.monotonic() + SNAPSHOT_S
+        if deadline is not None:
+            read_deadline = min(read_deadline, deadline)
         with resp:
-            event = ""
-            while time.monotonic() < deadline and not wanted.issubset(found):
+            event, data_lines = "", []
+            pending = b""
+            while not set(ENTITIES).issubset(found):
+                remaining = read_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                if resp.fp is None:  # a finite/closed response may close its stream after the last chunk
+                    break
                 try:
-                    raw = resp.readline()
+                    # urllib exposes no public response timeout setter. Its HTTP/HTTPS
+                    # response wraps a SocketIO here; keep each receive inside the budget.
+                    resp.fp.raw._sock.settimeout(min(self.timeout, remaining))
+                    chunk = resp.read1(4096)
                 except (socket.timeout, TimeoutError):
                     break
-                if not raw:
+                except OSError as e:
+                    raise ToolError(f"Lost the controller event stream: {e}") from None
+                if not chunk:
                     break
-                line = raw.decode("utf-8", "replace").rstrip("\r\n")
-                if line.startswith("event:"):
-                    event = line[6:].strip()
-                elif line.startswith("data:") and event == "state":
-                    try:
-                        d = json.loads(line[5:].strip())
-                    except ValueError:
-                        continue
-                    name = d.get("name")
-                    if not name:
-                        continue
-                    domain = re.split(r"[-/]", str(d.get("id", "")), maxsplit=1)[0]
-                    found[name] = {"domain": domain, "value": d.get("value"), "state": d.get("state")}
-                elif line == "":
-                    event = ""
+                pending += chunk
+                if len(pending) > 65536:
+                    raise ToolError("Controller sent an oversized event-stream line.")
+                while b"\n" in pending:
+                    raw, pending = pending.split(b"\n", 1)
+                    line = raw.decode("utf-8", "replace").rstrip("\r")
+                    if line.startswith("event:"):
+                        event = line[6:].strip()
+                    elif line.startswith("data:"):
+                        data_lines.append(line[5:].lstrip(" "))
+                    elif not line:
+                        if event == "state":
+                            self._state_event("\n".join(data_lines), found)
+                        event, data_lines = "", []
         if not found:
-            raise ToolError("The controller answered but sent no values. Is the web page's login right?")
+            raise ToolError("The controller sent no state values before the event stream ended or timed out.")
         return found
+
+    def _state_event(self, payload: str, found: dict[str, dict[str, Any]]) -> None:
+        try:
+            d = json.loads(payload)
+        except ValueError:
+            return
+        if not isinstance(d, dict):
+            return
+        ident = str(d.get("id", ""))
+        domain = re.split(r"[-/]", ident, maxsplit=1)[0]
+        name = d.get("name") or self._entity_names.get(ident)
+        if not isinstance(name, str) or ENTITIES.get(name) != domain:
+            return
+        self._entity_names[ident] = name
+        found[name] = {"domain": domain, "value": d.get("value"), "state": d.get("state")}
 
     # ---- writes ----
     def post(self, domain: str, name: str, action: str, **params: Any) -> None:
@@ -193,7 +227,7 @@ def _num(snap: dict, name: str) -> float | None:
         f = float(v)
     except (TypeError, ValueError):
         return None
-    return None if f != f else f          # NaN -> None
+    return f if math.isfinite(f) else None
 
 
 def _flag(snap: dict, name: str) -> bool | None:
@@ -334,42 +368,107 @@ def get_faults() -> dict[str, Any]:
     }
 
 
+@dataclass(frozen=True)
+class Readback:
+    boot: str
+    sequence: int
+    value: float
+
+
+def _readback(snap: dict, name: str) -> Readback:
+    try:
+        raw = json.loads(_text(snap, name) or "")
+        boot, sequence, value = raw["boot"], raw["sequence"], raw["value"]
+        low, high = READBACKS[name]
+        if (not isinstance(boot, str) or not re.fullmatch(r"[0-9a-f]{16}", boot)
+                or type(sequence) is not int or not 1 <= sequence <= 0xFFFFFFFF
+                or isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or not low <= value <= high
+                or (name == "Power readback" and value not in (0, 1))):
+            raise ValueError
+        return Readback(boot, sequence, float(value))
+    except (ValueError, TypeError, KeyError):
+        raise ToolError(
+            f"No valid {name!r} from the controller. Install the matching firmware "
+            "and wait for a successful heater poll before using write tools."
+        ) from None
+
+
+def _wait_readback(ctl: Controller, name: str, previous: Readback, deadline: float,
+                   requested: float | None = None) -> tuple[Readback, dict]:
+    while time.monotonic() < deadline:
+        time.sleep(min(READBACK_CHECK_S, max(0.0, deadline - time.monotonic())))
+        snap = ctl.snapshot(deadline=deadline)
+        _require_link(snap, "waiting for a verified heater reading")
+        current = _readback(snap, name)
+        if current.boot != previous.boot:
+            raise ToolError("The controller restarted during verification; read status and try again.")
+        # Unsigned subtraction also permits sequence rollover, but rejects older events.
+        advance = (current.sequence - previous.sequence) & 0xFFFFFFFF
+        if 0 < advance < 0x80000000:
+            if requested is None or abs(current.value - requested) < 0.01:
+                return current, snap
+    raise ToolError(f"Timed out waiting for a fresh matching {name!r} from the heater.")
+
+
+def _write_control(name: str, requested: float, domain: str, entity: str,
+                   action: str, **params: Any) -> dict[str, Any]:
+    # Serialize control calls so one tool cannot supersede another while it verifies.
+    with _write_lock:
+        ctl = _controller()
+        snap = ctl.snapshot()
+        _require_link(snap, "changing the heater")
+        previous = _readback(snap, name)
+        before, snap = _wait_readback(ctl, name, previous, time.monotonic() + CONFIRM_S)
+        result = {
+            "before": before.value, "after": before.value,
+            "confirmed": True, "write_sent": False, "heat_pump_link": True,
+            "state": _text(snap, "State"),
+        }
+        if abs(before.value - requested) < 0.01:
+            return result
+        result.update(after=None, confirmed=False, write_sent=True)
+        # A transport error can occur after the POST reached the ESP32. Never retry it.
+        try:
+            ctl.post(domain, entity, action, **params)
+            deadline = time.monotonic() + CONFIRM_S
+            snap = ctl.snapshot(deadline=deadline)
+            _require_link(snap, "confirming the change")
+            barrier = _readback(snap, name)
+            if barrier.boot != before.boot:
+                raise ToolError("The controller restarted after the command.")
+            # Capture the sequence AFTER the POST, then require a later successful
+            # read. A read between the preflight snapshot and POST cannot confirm it.
+            after, snap = _wait_readback(ctl, name, barrier, deadline, requested)
+            result.update(after=after.value, confirmed=True, heat_pump_link=True,
+                          state=_text(snap, "State"))
+        except ToolError as e:
+            result.update(reason=f"Change unconfirmed; command was not retried. {e}",
+                          heat_pump_link=_flag(snap, "Heat pump link"),
+                          state=_text(snap, "State"))
+        return result
+
+
 @_tool(annotations={"readOnlyHint": False, "idempotentHint": True})
 def set_power(on: bool) -> dict[str, Any]:
-    """Switch the heat pump on or off (the same as the power button on its
-    panel). Refused if the heat pump is not answering the controller. Reads
-    the switch back after the controller's next poll (about seven seconds) and
-    reports before and after; "confirmed" is true only if the heat pump then
-    reported the requested state. Switching on does not start heating until
-    the pool pump is running; the unit also waits at least three minutes
-    after any stop."""
-    ctl = _controller()
-    snap = ctl.snapshot()
-    _require_link(snap, "switching power")
-    before = _flag(snap, "Power")
-    ctl.post("switch", "Power", "turn_on" if on else "turn_off")
-    time.sleep(SETTLE_S)
-    snap = ctl.snapshot()
-    after = _flag(snap, "Power")
-    link = _flag(snap, "Heat pump link") is True
-    return {
-        "requested": "on" if on else "off",
-        "before": None if before is None else ("on" if before else "off"),
-        "after": None if after is None else ("on" if after else "off"),
-        "confirmed": link and after is on,
-        "heat_pump_link": link,
-        "state": _text(snap, "State"),
-    }
+    """Set heater power. Requires a fresh successful register read before acting.
+    Skips an already-satisfied request. Confirms only from a fresh matching read
+    after the command, never from the optimistic switch. Requires matching firmware.
+    Switching on still needs water flow and the heat pump's normal restart delay."""
+    result = _write_control("Power readback", float(on), "switch", "Power",
+                            "turn_on" if on else "turn_off")
+    result["requested"] = "on" if on else "off"
+    for key in ("before", "after"):
+        value = result[key]
+        result[key] = None if value is None else "on" if value == 1 else "off"
+    return result
 
 
 @_tool(annotations={"readOnlyHint": False, "idempotentHint": True})
 def set_heating_setpoint(celsius: float) -> dict[str, Any]:
-    """Set the heating setpoint in degrees Celsius: 15.0 to 38.0 in steps of
-    0.5. Refused if the heat pump is not answering the controller. Reads the
-    value back after the controller's next poll (about seven seconds) and
-    reports before and after; "confirmed" is true only if the heat pump then
-    reported the requested value. The heat pump keeps the setting in permanent
-    memory, so only change it when it needs to change."""
+    """Set 15–38 °C in 0.5 °C steps. Requires fresh heater readbacks and matching
+    firmware. Skips unchanged settings to avoid unnecessary permanent-memory writes.
+    A sent command is never retried; confirmed needs a new matching register read."""
     try:
         value = float(celsius)
     except (TypeError, ValueError):
@@ -379,22 +478,12 @@ def set_heating_setpoint(celsius: float) -> dict[str, Any]:
     if abs(value * 2 - round(value * 2)) > 1e-6:
         raise ToolError("Setpoint must be a multiple of 0.5 °C (for example 30.0 or 30.5).")
     value = round(value * 2) / 2
-    ctl = _controller()
-    snap = ctl.snapshot()
-    _require_link(snap, "changing the setpoint")
-    before = _num(snap, "Heating setpoint")
-    ctl.post("number", "Heating setpoint", "set", value=f"{value:.1f}")
-    time.sleep(SETTLE_S)
-    snap = ctl.snapshot()
-    after = _num(snap, "Heating setpoint")
-    link = _flag(snap, "Heat pump link") is True
-    return {
-        "requested_c": value,
-        "before_c": before,
-        "after_c": after,
-        "confirmed": link and after is not None and abs(after - value) < 0.01,
-        "heat_pump_link": link,
-    }
+    result = _write_control("Heating setpoint readback", value, "number",
+                            "Heating setpoint", "set", value=f"{value:.1f}")
+    result["requested_c"] = value
+    result["before_c"] = result.pop("before")
+    result["after_c"] = result.pop("after")
+    return result
 
 
 if __name__ == "__main__":
@@ -402,3 +491,4 @@ if __name__ == "__main__":
         print(json.dumps(get_status(), indent=2))
         sys.exit(0)
     mcp.run()
+
