@@ -57,7 +57,10 @@ SETPOINT_MIN, SETPOINT_MAX, SETPOINT_STEP = 15.0, 38.0, 0.5
 # Control readbacks come only from successful Modbus reads, with a boot id and
 # sequence packaged atomically with the value. Writable entities are optimistic.
 CONFIRM_S = 15.0
-READBACK_CHECK_S = 0.5
+# The controller polls the heat pump every 5 s, so a readback record cannot
+# change faster than that. Each check opens a fresh digest-authenticated
+# connection to the ESP32, so checking more often only loads the controller.
+READBACK_CHECK_S = 2.0
 SNAPSHOT_S = 4.0          # how long to wait for the controller's state burst
 READBACKS = {"Power readback": (0.0, 1.0), "Heating setpoint readback": (15.0, 38.0)}
 _write_lock = threading.Lock()
@@ -383,15 +386,22 @@ def _readback(snap: dict, name: str) -> Readback:
         if (not isinstance(boot, str) or not re.fullmatch(r"[0-9a-f]{16}", boot)
                 or type(sequence) is not int or not 1 <= sequence <= 0xFFFFFFFF
                 or isinstance(value, bool) or not isinstance(value, (int, float))
-                or not math.isfinite(value) or not low <= value <= high
-                or (name == "Power readback" and value not in (0, 1))):
+                or not math.isfinite(value)):
             raise ValueError
-        return Readback(boot, sequence, float(value))
     except (ValueError, TypeError, KeyError):
         raise ToolError(
             f"No valid {name!r} from the controller. Install the matching firmware "
             "and wait for a successful heater poll before using write tools."
         ) from None
+    # A well-formed record with a value this tool does not handle is the heat
+    # pump's doing (for example a setpoint set from the panel outside 15-38 °C),
+    # not a firmware mismatch, so say so.
+    if not low <= value <= high or (name == "Power readback" and value not in (0, 1)):
+        raise ToolError(
+            f"The heat pump reports {value:g} for {name!r}, outside the range this tool "
+            f"handles ({low:g} to {high:g}). Change it from the heat pump's panel."
+        )
+    return Readback(boot, sequence, float(value))
 
 
 def _wait_readback(ctl: Controller, name: str, previous: Readback, deadline: float,

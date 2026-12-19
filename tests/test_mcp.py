@@ -206,6 +206,13 @@ class ControlTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(heater.ToolError):
                 heater._readback({"Power readback": entity(value)}, "Power readback")
 
+    def test_out_of_range_record_names_the_heat_pump_not_the_firmware(self):
+        snap = {"Heating setpoint readback": record(40.0)}
+        with self.assertRaises(heater.ToolError) as ctx:
+            heater._readback(snap, "Heating setpoint readback")
+        self.assertIn("outside the range", str(ctx.exception))
+        self.assertNotIn("firmware", str(ctx.exception))
+
     def test_status_maps_invalid_temperatures_to_null(self):
         status = heater._status({"Water in": entity(math.nan), "Water out": entity(math.inf)})
         self.assertIsNone(status["temperatures_c"]["water_in"])
