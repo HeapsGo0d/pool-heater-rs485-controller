@@ -6,7 +6,7 @@ An ESP32-S3 running ESPHome sits on the heat pump main board's central-control p
 
 **Status:** version 1.0 has been installed and working since 8 December 2026. Live status, power on/off, heating setpoint, fault flags and firmware updates over wifi all work. Version 1.1 (installed 19 December 2026) adds "no reply" detection that works after start-up, named fault bits, a defrost indicator, a short event history, the day's compressor run time and starts, controller health figures and the MCP server. Its first read confirmed the E03 fault bit; see [Not yet tested on the unit](#not-yet-tested-on-the-unit) for what remains.
 
-Version **1.1.1** in this repository adds verified MCP readbacks and correct handling of failed temperature sensors. It has not been flashed to the unit as part of this change. Install the YAML **and** its companion header before using the updated MCP write tools; reads remain usable with older firmware.
+Version **1.1.1** (installed 19 December 2026) adds verified MCP readbacks and shows a failed temperature sensor as unavailable instead of −0.1 °C. On its first read both readback records were present, with the boot id and sequence numbers advancing on every 5-second poll. The YAML now needs its companion header `pool_heater_helpers.h` beside it for every compile; reads remain usable with older firmware, but the MCP write tools refuse to act without the readback records.
 
 ## Repository layout
 
@@ -348,7 +348,7 @@ On Windows, choose an output path and compiler appropriate to your installation.
 
 ## Not yet tested on the unit
 
-Version 1.1 was installed on 19 December 2026. Version 1.1.1 still needs a hardware check of readback confirmation and failed-sensor display. The following observations distinguish what has been confirmed on the unit from what remains:
+Versions 1.1 and 1.1.1 were installed on 19 December 2026. The 1.1.1 readback records are confirmed present and advancing on the unit; a verified MCP write (`confirmed: true` from a fresh read) and the failed-sensor display have not yet been exercised against it. The following observations distinguish what has been confirmed on the unit from what remains:
 
 Confirmed at the install on 19 December 2026: Heat pump link on with "Since last reply" at 1 s; Active faults reading "E03 water flow failure, water flow lockout" (flags 512 / 8 / 0 / 0) during the daily pump-off, which confirms the E03 bit and the decoder; E07 and R04 reading 66.0 °C and 1.0 °C (tenths scale confirmed); Recent events and Last fault written with real times; memory free 251 KB a minute after start.
 
